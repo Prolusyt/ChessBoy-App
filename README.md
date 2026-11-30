@@ -1,0 +1,252 @@
+# ChessBoy
+
+**An evaluation bar, best-move arrows and a chess coach for every chessboard
+on your screen.**
+
+ChessBoy sits in the system tray and watches your screen. Whenever it sees a
+chessboard, on lichess, chess.com, a study site, a PDF or a video, it reads
+the position straight from the pixels, has a chess engine analyse it, and
+draws a lichess-style evaluation bar next to the board. It only looks at the
+screen; it never touches the website or app.
+
+![Learn mode: best move in blue, second best in red, the opponent's threat in orange, and the explanation panel](docs/learn-mode.png)
+
+## Features
+
+- **Evaluation bar beside every board**, even several boards at once (for
+  example a study page with side variations). Each one is analysed in parallel.
+- **Best move in blue, second best in red**, drawn as arrows on the board.
+- **Knows whose turn it is.** It follows the game move by move, so the bar
+  doesn't flip around when you click a piece or a site shows no highlights.
+- **Learn mode** explains *why* the best move is good ("forks the king and
+  rook", "stops the threat …Qxf7#"), shows what your opponent threatens, marks
+  pieces that can be won, and lets you step through the engine's line on a
+  small board of its own.
+- **Two engines:** [Stockfish](https://stockfishchess.org), downloaded
+  automatically on first start, or [Leela Chess Zero](https://lczero.org) on
+  your graphics card. Switch between them from the tray menu.
+- **Adjustable strength:** suggestions at full strength or like a 1320–2800
+  Elo player.
+- **Reads any 2D board style.** Point it at a starting position once and it
+  learns a site's piece set for near-perfect reading.
+
+## Fair play
+
+ChessBoy is meant for **analysis, studying, puzzles, watching games and
+reviewing your own games**. Using engine help in games against other people
+breaks the fair-play rules of every chess site (lichess, chess.com and others)
+and gets accounts closed. Please don't.
+
+## Install
+
+### Windows
+
+**Option A, ready-made program:** download `ChessBoy-windows` from the latest
+run under **Actions** in this repository, unzip it and start `ChessBoy.exe`.
+No Python needed.
+
+**Option B, from source:**
+
+1. Install Python 3.10 or newer from [python.org](https://www.python.org/downloads/)
+   (tick "Add python.exe to PATH").
+2. Download or clone this repository and double-click **`start-windows.bat`**.
+   The first start sets everything up, which takes a minute; later starts are
+   instant.
+
+### macOS / Linux
+
+```sh
+./start.sh
+```
+
+- **macOS:** allow the Terminal (or the app) under *System Settings → Privacy
+  & Security → Screen Recording*.
+- **Linux:** needs an X11 session; Wayland does not let apps read the screen.
+
+On first start ChessBoy downloads the newest official Stockfish release from
+GitHub. A small black-and-white icon appears in the tray, and bars show up
+next to boards automatically.
+
+## Using it
+
+Left-click the tray icon to turn ChessBoy on or off. Right-click it for the menu:
+
+| Menu item | What it does |
+| --- | --- |
+| Show evaluation bars | On/off switch (same as left-clicking the icon). |
+| Show best move as an arrow | The engine's best move as a blue arrow. |
+| Also show the second-best move (red) | The engine's second choice as a red arrow. |
+| Learn mode: explain moves and threats | See [Learn mode](#learn-mode). |
+| Best move for | Only your moves (the side at the bottom, default), or whoever is to move. |
+| Engine | Stockfish (processor) or Leela Chess Zero (graphics card). |
+| Best-move strength | Full strength, or suggestions like a 2800 … 1320 Elo player. The bar always stays at full strength. |
+| Learn piece set | Show a board in the **starting position**, then click this: ChessBoy learns that site's piece artwork. It also does this by itself when it sees a starting position it can't read. |
+| Side to move if it can't be seen | Who is to move before any move has been seen. |
+| Board orientation | Detected automatically; force it if a site confuses it. |
+| Start when I log in | Start ChessBoy with your computer. |
+| Update Stockfish to the newest release | Downloads a newer Stockfish if one is out. |
+| Open settings file | Opens `config.json` (see [Settings](#settings)). |
+
+**Reading the bar.** White fills from White's side, like on lichess. The
+number at the leading side's end is the advantage in pawns (`M3` = mate in 3).
+A `*` after the number means the side to move is still a guess. A grey bar
+with `?` means a board was found but its position couldn't be read.
+
+**Whose turn it is.** A screenshot doesn't say whose turn it is, so ChessBoy
+follows the game: every move it sees tells it who moved. Before the first
+move, it uses the site's last-move highlight, and if there is none, it assumes
+the side at the bottom is to move.
+
+### Learn mode
+
+Learn mode works on the biggest board on screen.
+
+- **On the board:** your best move in blue, the second best in red, and the
+  opponent's threat in orange (what they would play if it were their move
+  again). On the opponent's turn the orange arrow shows the move they will
+  most likely play. Rings mark pieces that can be won: red around yours, green
+  around theirs.
+- **In the panel beside the board:** the best move and the reasons it works
+  (wins a piece for free, forks, attacks an undefended piece, stops a threat,
+  develops a piece, …), the opponent's threat, and a small board where ◀ ▶
+  step through the engine's line. Drag the panel wherever you like; ✕ turns
+  learn mode off.
+
+The reasons are worked out with chess rules applied to the engine's move, so
+they name concrete ideas. For deeper plans, step through the line.
+
+### Leela Chess Zero
+
+[Leela Chess Zero (Lc0)](https://lczero.org) is a neural-network engine that
+runs on the graphics card and is known for long-term positional sacrifices.
+ChessBoy does not download it; to use it, put two things into the `lc0`
+folder inside ChessBoy's data folder (see [Settings](#settings) for where that
+is):
+
+1. **The Lc0 program**, unpacked, from the
+   [Lc0 releases](https://github.com/LeelaChessZero/lc0/releases). For NVIDIA
+   graphics cards take the `gpu-nvidia-cuda12` build.
+2. **A network file** (`*.pb.gz`) from the
+   [best networks](https://lczero.org/play/networks/bestnets/) list. Bigger
+   networks are stronger per position but slower: on a laptop GPU, T82 is a
+   good balance; BT4-it332 is the strongest and needs about 4 GB of graphics
+   memory.
+
+Then choose **Engine → Leela Chess Zero** in the tray menu. ChessBoy uses the
+newest Lc0 version and the biggest network it finds. The first analysis takes
+a few seconds while the network loads onto the card.
+
+### Settings
+
+`config.json` (tray menu → *Open settings file*):
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `depth` / `max_time` | 22 / 4.0 | Stockfish search depth and the time limit per position in seconds (Leela uses only the time). |
+| `engines` / `engine_threads` | 2 / 1 | Stockfish processes running in parallel (positions analysed at once) and CPU threads for each. More threads = deeper and faster analysis. |
+| `hash_mb` | 64 | Memory per Stockfish process. |
+| `engine` | `"stockfish"` | `stockfish` or `lc0`. |
+| `engine_path` | `""` | Use your own Stockfish instead of the downloaded one. |
+| `lc0_path` / `lc0_weights` | `""` | Lc0 program and network file; empty = found in the `lc0` folder. |
+| `lc0_engines` | 1 | Lc0 processes sharing the graphics card. |
+| `lc0_backend` | `""` | Force an Lc0 backend such as `cuda-fp16`; empty lets Lc0 choose. |
+| `engine_elo` | 0 | Strength of the suggested moves in Elo (about 1320–3190); 0 = full strength. |
+| `show_best_move` / `show_second_move` | true / true | Blue and red arrows. |
+| `best_move_for` | `"bottom"` | `bottom` (your side) or `to_move`. |
+| `learn_mode` | false | Learn mode on or off. |
+| `scan_interval_ms` | 350 | How often the screen is scanned. |
+| `min_board_px` | 96 | Ignore boards smaller than this. |
+| `bar_width` | 0 | Bar width in pixels; 0 scales it with the board. |
+
+The data folder holds the settings, the downloaded Stockfish, the `lc0`
+folder, learned piece sets and a log file:
+
+- Windows: `%APPDATA%\ChessBoy`
+- macOS: `~/Library/Application Support/ChessBoy`
+- Linux: `~/.config/chessboy`
+
+### Troubleshooting
+
+Save a screenshot of the board and run:
+
+```sh
+python -m chessboy --image screenshot.png --annotate found.png
+```
+
+It prints every board it found, the position it read (as FEN), the evaluation
+and the best move, and writes `found.png` with the boards marked.
+
+## Privacy
+
+- Everything happens **on your computer**. Screenshots are analysed in memory
+  and never saved or sent anywhere. When ChessBoy learns a piece set, it keeps
+  only the shapes of the pieces it learned.
+- The only internet access is downloading Stockfish from its official GitHub
+  page (on first start and when you ask for an update).
+- The log file (`chessboy.log` in the data folder) contains no account names:
+  your home folder is written as `~` and other user folders as `<user>`.
+
+## How it works
+
+1. **Capture.** Every monitor is grabbed with `mss`. On Windows, ChessBoy's own
+   bars, arrows and panel are excluded from capture.
+2. **Board detection** (`chessboy/detector.py`). Edges outline the squares;
+   squares on a common lattice are grouped, and a group counts as a board only
+   if its 64 cells alternate between two colours. This also finds small boards
+   and boards without a border.
+3. **Piece recognition** (`chessboy/recognizer.py`). Arrows and circles drawn
+   on the board, and the red glow under a king in check, are blended back out
+   first. Each square becomes a silhouette that is matched against templates
+   of ten piece sets; pieces with the same artwork are given types together,
+   and impossible positions are rejected.
+4. **Following the game** (`chessboy/stability.py`). A reading that follows
+   from the shown position by a legal move is shown at once, and that move
+   settles whose turn it is. Anything else must be read the same way for about
+   a second, so drags, animations and misreads don't make the bar jump.
+5. **Analysis** (`chessboy/engine.py`, `chessboy/uci.py`). A pool of engine
+   processes analyses the positions on screen over the UCI protocol; results
+   are cached per position.
+6. **Overlay** (`chessboy/overlay.py`). Bars and arrows are small
+   always-on-top windows that mouse clicks pass through.
+7. **Learn mode** (`chessboy/teacher.py`, `chessboy/learn_panel.py`). The
+   threat is the engine's best move with the opponent to move. The reasons
+   come from chess rules applied to the move: material won, forks, discovered
+   attacks, pieces saved or defended, threats stopped, castling, development.
+
+The chess rules (moves, FEN, notation, check and mate) are implemented in
+`chessboy/chesscore.py` and checked against the standard perft move counts.
+
+## Development
+
+```sh
+pip install -r requirements-dev.txt
+pytest                                   # tests (set STOCKFISH=/path/to/stockfish for the engine tests)
+python tools/evaluate.py --holdout       # reading accuracy on piece sets left out of the templates
+python tools/build_templates.py          # rebuild chessboy/templates.npz from assets/pieces
+build-windows.bat                        # Windows program via PyInstaller (output in dist/)
+```
+
+## License
+
+ChessBoy is made by **[Prolusyt](https://github.com/Prolusyt)** and released
+under the **[PolyForm Noncommercial License 1.0.0](LICENSE.md)**.
+
+- ✅ You may use, study, change and share ChessBoy, and publish your own
+  forks, for any **non-commercial** purpose.
+- ✅ Keep the `Required Notice` line from [LICENSE.md](LICENSE.md) and credit
+  **Prolusyt** as the original author in your copy or fork.
+- ❌ No commercial use: you may not sell ChessBoy or a modified version, or
+  use it in a paid product or service.
+
+### Third-party software and artwork
+
+- **Stockfish** and **Leela Chess Zero** are separate programs under the
+  GPL-3.0. ChessBoy does not include them; it downloads Stockfish from the
+  official release page and talks to either engine as a separate process.
+- The piece artwork in `assets/pieces` and the recognition templates built from
+  it keep their own licenses, credited in
+  [assets/pieces/LICENSES.md](assets/pieces/LICENSES.md).
+- ChessBoy uses [PySide6](https://doc.qt.io/qtforpython/) (Qt for Python,
+  LGPL-3.0), [OpenCV](https://opencv.org) (Apache 2.0),
+  [NumPy](https://numpy.org) (BSD) and
+  [python-mss](https://github.com/BoboTiG/python-mss) (MIT).

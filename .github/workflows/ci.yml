@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update && sudo apt-get install -y stockfish libcairo2 libegl1
+      - run: pip install -r requirements-dev.txt
+      - run: STOCKFISH=/usr/games/stockfish pytest -q
+
+  windows-exe:
+    runs-on: windows-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pyinstaller
+      - run: python -m PyInstaller --noconfirm --windowed --name ChessBoy --add-data "chessboy\templates.npz;chessboy" --add-data "assets\pieces\cburnett;assets\pieces\cburnett" run_chessboy.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ChessBoy-windows
+          path: dist/ChessBoy

@@ -1,0 +1,99 @@
+"""Side to move and orientation must stay right over a game, whatever single frames show."""
+import chessboy.chesscore as chess
+
+from chessboy.stability import CONFIRM_S, PositionFilter, turns_after
+
+START = chess.STARTING_FEN
+AFTER_E4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+AFTER_E4_E5 = "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"
+AFTER_E4_E5_NF3 = "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2"
+
+
+def turn(fen):
+    return fen.split()[1]
+
+
+def other(fen):
+    parts = fen.split()
+    parts[1] = "w" if parts[1] == "b" else "b"
+    return " ".join(parts)
+
+
+def rotated(fen):
+    """What the reader produces when it gets the board's orientation wrong."""
+    b = chess.Board(fen)
+    b = b.transform(chess.flip_vertical).transform(chess.flip_horizontal)
+    return b.fen()
+
+
+def test_turns_after_a_move():
+    assert turns_after(START, AFTER_E4) == {chess.BLACK}
+    assert turns_after(START, AFTER_E4_E5, trust_turn=True) == {chess.WHITE}   # two plies
+    # with an untrusted turn, "e4 e5" and "e5 e4" can't be told apart
+    assert turns_after(START, AFTER_E4_E5) == {chess.WHITE, chess.BLACK}
+
+
+def test_the_starting_position_is_always_white_to_move():
+    f = PositionFilter()
+    fen, known, _ = f.update(other(START), False, False, 0.0)
+    assert fen == START and known
+    fen, known, _ = f.update(other(AFTER_E4_E5), False, False, 0.3)   # a scan missed e4
+    assert turn(fen) == "w" and known
+    assert turns_after(other(AFTER_E4), AFTER_E4_E5) == {chess.WHITE}  # old turn was a wrong guess
+    assert turns_after(AFTER_E4, other(AFTER_E4)) == set()            # same pieces: no move
+
+
+def test_a_move_decides_whose_turn_it_is_even_when_the_page_shows_no_highlight():
+    f = PositionFilter()
+    f.update(START, False, False, 0.0)
+    # the reader guessed "white to move" for every frame (no highlight on the page)
+    fen, known, _ = f.update(other(AFTER_E4), False, False, 0.3)
+    assert turn(fen) == "b" and known
+    fen, known, _ = f.update(other(AFTER_E4_E5), False, False, 0.6)
+    assert turn(fen) == "w" and known
+    fen, known, _ = f.update(other(AFTER_E4_E5_NF3), False, False, 0.9)
+    assert turn(fen) == "b" and known
+
+
+def test_selecting_a_piece_does_not_flip_the_turn():
+    f = PositionFilter()
+    f.update(START, False, False, 0.0)
+    f.update(AFTER_E4, False, False, 0.3)
+    # Black clicks a piece: its square lights up too, and the frame reads "white to move".
+    for t in (0.6, 1.0, 1.5, 2.5, 4.0):
+        fen, known, _ = f.update(other(AFTER_E4), True, False, t)
+        assert fen == AFTER_E4 and known
+
+
+def test_a_wrong_highlight_reading_is_corrected_by_the_next_move():
+    f = PositionFilter()
+    f.update(other(AFTER_E4), True, False, 0.0)   # first sight: highlight read wrongly
+    fen, _, _ = f.update(other(AFTER_E4_E5), True, False, 0.3)
+    assert turn(fen) == "w"
+
+
+def test_turn_guess_is_upgraded_by_a_highlight():
+    f = PositionFilter()
+    f.update(other(AFTER_E4), False, False, 0.0)   # guessed white
+    fen, known, _ = f.update(AFTER_E4, True, False, 0.3)
+    assert fen == AFTER_E4 and known
+
+
+def test_one_frame_with_the_wrong_orientation_changes_nothing():
+    f = PositionFilter()
+    f.update(START, False, False, 0.0)
+    f.update(AFTER_E4, False, False, 0.3)
+    fen, _, flipped = f.update(rotated(AFTER_E4), False, True, 0.6)
+    assert fen == AFTER_E4 and flipped is False
+    # even a move read with the wrong orientation is understood
+    fen, _, flipped = f.update(rotated(AFTER_E4_E5), False, True, 0.9)
+    assert fen == AFTER_E4_E5 and flipped is False
+
+
+def test_a_real_new_position_still_shows_after_confirmation():
+    f = PositionFilter()
+    f.update(START, False, False, 0.0)
+    other_game = "4k3/8/8/8/8/8/4P3/4K3 w - - 0 1"
+    assert f.update(other_game, True, True, 0.3)[0] == START
+    fen, _, flipped = f.update(other_game, True, True, 0.3 + CONFIRM_S + 0.01)
+    assert fen == other_game and flipped is True

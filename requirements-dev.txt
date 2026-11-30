@@ -1,0 +1,5 @@
+-r requirements.txt
+cairosvg>=2.7
+pillow>=10
+pytest>=8
+pyinstaller>=6.3
