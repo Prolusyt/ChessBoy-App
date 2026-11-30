@@ -88,7 +88,8 @@ def test_newest_lc0_version_is_used(tmp_path, monkeypatch):
     monkeypatch.setattr(lc0mod, "data_dir", lambda: tmp_path)
     for folder in ("lc0-v0.32.1", "lc0-v0.33.0-rc0", "lc0-v0.31.2", "custom"):
         (tmp_path / "lc0" / folder).mkdir(parents=True)
-        (tmp_path / "lc0" / folder / "lc0.exe").write_bytes(b"")
+        for name in ("lc0.exe", "lc0"):                  # Windows and Linux/macOS program names
+            (tmp_path / "lc0" / folder / name).write_bytes(b"")
     (tmp_path / "lc0" / "net.pb.gz").write_bytes(b"x")
     assert lc0mod.find_lc0(Config()).exe.parent.name == "lc0-v0.33.0-rc0"
     assert lc0mod._version(tmp_path / "lc0-v0.33.0" / "lc0.exe") > \
