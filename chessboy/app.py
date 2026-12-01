@@ -15,7 +15,7 @@ from PySide6.QtCore import QObject, QPoint, QRect, QThread, QUrl, Signal, Slot
 from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from . import autostart, stockfish_fetch
+from . import autostart, stockfish_fetch, style_engines
 from .lc0 import find_lc0, lc0_dir
 from .config import Config, data_dir
 from .engine import EvalService, Evaluation
@@ -88,7 +88,8 @@ class ScanThread(QThread):
 class EngineBridge(QObject):
     """Moves engine results (from worker threads) onto the GUI thread."""
     result = Signal(str, object)
-    ready = Signal(str, str, str)      # path, engine name, kind ("stockfish" / "lc0")
+    ready = Signal(str, str, str)      # path, engine name, kind ("stockfish" / "lc0" / "style")
+    style_failed = Signal(str, str)    # aggressive engine key, error
     failed = Signal(str)
     status = Signal(str)
 
@@ -129,6 +130,8 @@ class App(QObject):
         self.bridge.ready.connect(self._on_engine_ready)
         self.bridge.failed.connect(self._on_engine_failed)
         self.bridge.status.connect(lambda msg: self._notify(msg))
+        self.bridge.style_failed.connect(self._on_style_failed)
+        self._engine_actions: dict[str, QAction] = {}
 
         self.scan = ScanThread(self.cfg)
         self.scan.enabled = self.cfg.enabled_on_start
@@ -155,6 +158,10 @@ class App(QObject):
                 return
             self._notify("Leela (Lc0) is not set up, so Stockfish is used. Put lc0 and a "
                          f"network file into {lc0_dir()}.")
+        style = style_engines.ENGINES.get(self.cfg.engine)
+        if style is not None and not update:
+            self._start_style_engine(style)
+            return
 
         def work():
             try:
@@ -164,8 +171,9 @@ class App(QObject):
                 path = stockfish_fetch.ensure_engine(self.cfg.engine_path, self.bridge.status.emit,
                                                      update=update)
                 name = stockfish_fetch.engine_works(path) or "Stockfish"
-                if update and self.cfg.engine == "lc0" and find_lc0(self.cfg) is not None:
-                    # Leela stays in charge; the new Stockfish is used once switched to.
+                if update and self.cfg.engine != "stockfish" and self._engine_kind != "stockfish":
+                    # The chosen engine stays in charge; the new Stockfish is used once
+                    # switched to.
                     self.bridge.status.emit(f"Updated to {name}. Pick it in the Engine menu to use it.")
                     return
                 self.bridge.ready.emit(path, name, "stockfish")
@@ -174,8 +182,46 @@ class App(QObject):
                 self.bridge.failed.emit(str(exc))
         threading.Thread(target=work, daemon=True).start()
 
+    def _start_style_engine(self, style: "style_engines.StyleEngine") -> None:
+        """Start an aggressive engine, downloading it the first time it is picked."""
+        first = style_engines.installed(style) is None
+        self.engine_name = f"{style.name} ({'downloading' if first else 'starting'}…)"
+        self._update_status()
+
+        def work():
+            try:
+                path, _uci_name = style_engines.ensure(style, self.bridge.status.emit)
+                if first:
+                    self.bridge.status.emit(f"{style.name} is installed and analysing.")
+                self.bridge.ready.emit(path, style.name, "style")
+            except Exception as exc:  # noqa: BLE001
+                log.exception("could not start %s", style.name)
+                self.bridge.style_failed.emit(style.key, str(exc))
+        threading.Thread(target=work, daemon=True).start()
+
+    @Slot(str, str)
+    def _on_style_failed(self, key: str, message: str) -> None:
+        name = style_engines.ENGINES[key].name
+        self._notify(f"Could not set up {name}: {message}\nStockfish is used instead.")
+        if self.cfg.engine == key:
+            self._set_cfg("engine", "stockfish")
+            if "stockfish" in self._engine_actions:
+                self._engine_actions["stockfish"].setChecked(True)
+            self._start_engine()
+
     @Slot(str, str, str)
     def _on_engine_ready(self, path: str, name: str, kind: str = "stockfish") -> None:
+        if kind != "style" and self.cfg.engine in style_engines.ENGINES:
+            # A Stockfish start or update that finished after an aggressive engine was
+            # picked: that engine replaces the running one once it is ready.
+            return
+        if kind == "style":
+            key = next((k for k, e in style_engines.ENGINES.items() if e.name == name), "")
+            if self.cfg.engine != key:   # another engine was picked while this one downloaded
+                return
+            act = self._engine_actions.get(key)
+            if act is not None:
+                act.setText(self._style_menu_text(style_engines.ENGINES[key]))
         if self.engine is not None:
             self.engine.close()
         self.engine_name = name
@@ -197,10 +243,12 @@ class App(QObject):
                                       max_time=self.cfg.max_time, kind="lc0", extra_options=extra,
                                       multipv=2 if self.cfg.show_second_move else 1)
         else:
+            # The aggressive engines have no Elo limit: they always play their own style.
             self.engine = EvalService(path, on_result,
                                       workers=self.cfg.engines, threads=self.cfg.engine_threads,
                                       hash_mb=self.cfg.hash_mb, depth=self.cfg.depth,
-                                      max_time=self.cfg.max_time, elo=self.cfg.engine_elo,
+                                      max_time=self.cfg.max_time,
+                                      elo=self.cfg.engine_elo if kind == "stockfish" else 0,
                                       multipv=2 if self.cfg.show_second_move else 1)
         self.evals.clear()
         self._last_eval.clear()
@@ -488,6 +536,16 @@ class App(QObject):
             act.triggered.connect(lambda _c=False, v=value: self._set_engine_kind(v))
             group_e.addAction(act)
             engine_menu.addAction(act)
+            self._engine_actions[value] = act
+        engine_menu.addSection("Aggressive, loves sacrifices")
+        for style in style_engines.ENGINES.values():
+            act = QAction(self._style_menu_text(style), engine_menu, checkable=True)
+            act.setChecked(self.cfg.engine == style.key)
+            act.setEnabled(style.available)
+            act.triggered.connect(lambda _c=False, v=style.key: self._set_engine_kind(v))
+            group_e.addAction(act)
+            engine_menu.addAction(act)
+            self._engine_actions[style.key] = act
 
         strength_menu = menu.addMenu("Best-move strength")
         levels = list(STRENGTH_LEVELS)
@@ -539,12 +597,21 @@ class App(QObject):
         self._menu = menu
         self._update_status()
 
+    @staticmethod
+    def _style_menu_text(style: "style_engines.StyleEngine") -> str:
+        text = f"{style.name} ({style.style})"
+        if not style.available:
+            return f"{style.name} (not available for this computer)"
+        if style_engines.installed(style) is None:
+            text += f" · downloads {style.download().size_mb} MB"
+        return text
+
     def _update_status(self) -> None:
         n = len(self.boards)
         boards = "no boards" if n == 0 else f"{n} board" + ("s" if n != 1 else "")
         state = boards if self.scan.enabled else "paused"
         strength = f" · moves at {self.cfg.engine_elo} Elo" \
-            if self.cfg.engine_elo and self._engine_kind != "lc0" else ""
+            if self.cfg.engine_elo and self._engine_kind == "stockfish" else ""
         self.status_action.setText(f"{self.engine_name} · {state}{strength}")
 
     def _on_tray_activated(self, reason) -> None:

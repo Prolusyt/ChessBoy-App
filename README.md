@@ -22,9 +22,13 @@ screen; it never touches the website or app.
   rook", "stops the threat …Qxf7#"), shows what your opponent threatens, marks
   pieces that can be won, and lets you step through the engine's line on a
   small board of its own.
-- **Two engines:** [Stockfish](https://stockfishchess.org), downloaded
+- **Several engines:** [Stockfish](https://stockfishchess.org), downloaded
   automatically on first start, or [Leela Chess Zero](https://lczero.org) on
   your graphics card. Switch between them from the tray menu.
+- **Aggressive engines that love sacrifices:** Patricia, Rebel Maniac and
+  Absurd suggest attacking, sacrificial moves instead of the safest ones. Each
+  downloads itself the first time you pick it. See
+  [Aggressive engines](#aggressive-engines).
 - **Adjustable strength:** suggestions at full strength or like a 1320–2800
   Elo player.
 - **Reads any 2D board style.** Point it at a starting position once and it
@@ -78,8 +82,8 @@ Left-click the tray icon to turn ChessBoy on or off. Right-click it for the menu
 | Also show the second-best move (red) | The engine's second choice as a red arrow. |
 | Learn mode: explain moves and threats | See [Learn mode](#learn-mode). |
 | Best move for | Only your moves (the side at the bottom, default), or whoever is to move. |
-| Engine | Stockfish (processor) or Leela Chess Zero (graphics card). |
-| Best-move strength | Full strength, or suggestions like a 2800 … 1320 Elo player. The bar always stays at full strength. |
+| Engine | Stockfish (processor), Leela Chess Zero (graphics card), or one of the [aggressive engines](#aggressive-engines). |
+| Best-move strength | Full strength, or suggestions like a 2800 … 1320 Elo player (Stockfish only). The bar always stays at full strength. |
 | Learn piece set | Show a board in the **starting position**, then click this: ChessBoy learns that site's piece artwork. It also does this by itself when it sees a starting position it can't read. |
 | Side to move if it can't be seen | Who is to move before any move has been seen. |
 | Board orientation | Detected automatically; force it if a site confuses it. |
@@ -136,6 +140,25 @@ Then choose **Engine → Leela Chess Zero** in the tray menu. ChessBoy uses the
 newest Lc0 version and the biggest network it finds. The first analysis takes
 a few seconds while the network loads onto the card.
 
+### Aggressive engines
+
+For an attacking, sacrificial style, pick one of these under **Engine →
+Aggressive, loves sacrifices**. The first time you pick one, ChessBoy downloads
+it (the menu shows the size) and checks that the file is exactly the one it was
+tested with; after that it starts straight away.
+
+| Engine | Style | Strength | Download |
+| --- | --- | --- | --- |
+| [Patricia 5.1](https://github.com/Adam-Kulju/Patricia) | Aggressive, but plays sacrifices it believes in. Open source. | the strongest of the three | 5 MB, Windows and Linux |
+| [Rebel Maniac](https://rebel7775.wixsite.com/rebel) | Very aggressive: second on Ed Schröder's playing-style list. | about 3300 Elo | 57 MB, Windows (AVX2) |
+| [Absurd 1.0](https://rebel7775.wixsite.com/rebel/absurd-1-0) | Sacrifices the most of any engine and attacks like mad, even when it isn't sound. | about 2700–2800 Elo | 135 MB, Windows |
+
+With one of these engines, the bar shows *its* evaluation, which can be more
+optimistic about an attack than Stockfish would be. Rebel Maniac and Absurd are
+freeware without source code, downloaded from their author's Google Drive.
+Some antivirus programs flag chess engines; if one does not start, ChessBoy says
+so and uses Stockfish instead.
+
 ### Settings
 
 `config.json` (tray menu → *Open settings file*):
@@ -158,8 +181,9 @@ a few seconds while the network loads onto the card.
 | `min_board_px` | 96 | Ignore boards smaller than this. |
 | `bar_width` | 0 | Bar width in pixels; 0 scales it with the board. |
 
-The data folder holds the settings, the downloaded Stockfish, the `lc0`
-folder, learned piece sets and a log file:
+The data folder holds the settings, the downloaded Stockfish, the downloaded
+aggressive engines (`engines`), the `lc0` folder, learned piece sets and a log
+file:
 
 - Windows: `%APPDATA%\ChessBoy`
 - macOS: `~/Library/Application Support/ChessBoy`
@@ -181,8 +205,10 @@ and the best move, and writes `found.png` with the boards marked.
 - Everything happens **on your computer**. Screenshots are analysed in memory
   and never saved or sent anywhere. When ChessBoy learns a piece set, it keeps
   only the shapes of the pieces it learned.
-- The only internet access is downloading Stockfish from its official GitHub
-  page (on first start and when you ask for an update).
+- The only internet access is downloading engines: Stockfish from its official
+  GitHub page (on first start and when you ask for an update), and an
+  aggressive engine the first time you pick it (Patricia from GitHub, Rebel
+  Maniac and Absurd from their author's Google Drive).
 - The log file (`chessboy.log` in the data folder) contains no account names:
   your home folder is written as `~` and other user folders as `<user>`.
 
@@ -243,6 +269,10 @@ under the **[PolyForm Noncommercial License 1.0.0](LICENSE.md)**.
 - **Stockfish** and **Leela Chess Zero** are separate programs under the
   GPL-3.0. ChessBoy does not include them; it downloads Stockfish from the
   official release page and talks to either engine as a separate process.
+- **Patricia** (Adam Kulju, MIT), **Rebel Maniac** and **Absurd** (Ed Schröder
+  and Chris Whittington, freeware) are separate programs. ChessBoy does not
+  include them; it downloads them from their authors' pages when you first
+  pick one.
 - The piece artwork in `assets/pieces` and the recognition templates built from
   it keep their own licenses, credited in
   [assets/pieces/LICENSES.md](assets/pieces/LICENSES.md).
