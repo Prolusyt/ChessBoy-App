@@ -90,6 +90,51 @@ def test_one_frame_with_the_wrong_orientation_changes_nothing():
     assert fen == AFTER_E4_E5 and flipped is False
 
 
+def castling(fen):
+    return fen.split()[2]
+
+
+def play(f, fen, *sans, t=0.0):
+    """Feed the positions after each move, the way a scan reads them (castling from the pieces)."""
+    board = chess.Board(fen)
+    for san in sans:
+        board.push(next(m for m in board.legal_moves if board.san(m) == san))
+        reading = board.copy(stack=False)
+        reading.castling_rights = chess.BB_CORNERS
+        reading.castling_rights = reading.clean_castling_rights()
+        t += 0.3
+        fen_shown, _, _ = f.update(reading.fen(), False, False, t)
+    return fen_shown, board
+
+
+def test_a_king_that_walked_back_can_not_castle():
+    f = PositionFilter()
+    open_files = "r3k2r/pppqbppp/2n2n2/3pp3/3PP3/2N2N2/PPPQBPPP/R3K2R w KQkq - 0 1"
+    f.update(open_files, True, False, 0.0)
+    fen, board = play(f, open_files, "Kf1", "Kf8", "Ke1", "Ke8")
+    assert castling(fen) == "-"
+    engine = chess.Board(fen)
+    assert not any(engine.is_castling(m) for m in engine.legal_moves)
+
+
+def test_a_rook_that_moved_ends_only_its_own_side():
+    f = PositionFilter()
+    open_files = "r3k2r/pppqbppp/2n2n2/3pp3/3PP3/2N2N2/PPPQBPPP/R3K2R w KQkq - 0 1"
+    f.update(open_files, True, False, 0.0)
+    fen, _ = play(f, open_files, "Rg1", "Rb8", "Rh1", "Ra8")
+    assert castling(fen) == "Qk"
+
+
+def test_castling_comes_back_with_a_new_game():
+    f = PositionFilter()
+    f.update(START, False, False, 0.0)
+    play(f, START, "e4", "e5", "Ke2", "Ke7", "Ke1", "Ke8")
+    assert castling(f.fen) == "-"
+    f.update(START, False, False, 10.0)
+    fen, _, _ = f.update(START, False, False, 10.0 + CONFIRM_S + 0.01)
+    assert castling(fen) == "KQkq"
+
+
 def test_a_real_new_position_still_shows_after_confirmation():
     f = PositionFilter()
     f.update(START, False, False, 0.0)

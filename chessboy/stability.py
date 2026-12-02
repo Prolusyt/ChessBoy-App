@@ -15,6 +15,8 @@ has learned:
 - A reading that is the shown position turned around (the orientation was
   misjudged) is turned back. The same pieces seen with the other side at the
   bottom mean the board was really flipped on the page.
+- Castling stays ruled out for the rest of the game once a king or rook has
+  been seen off its start square, even after it walks back.
 - Any other change, such as pieces vanishing while being dragged or animated
   or a misread, must be read the same way for a moment before it is shown. A
   board that can't be read keeps its last position for a while instead of
@@ -127,6 +129,7 @@ class PositionFilter:
         self._turn_pending: bool | None = None
         self._turn_pending_since = 0.0
         self._lost_since: float | None = None
+        self._no_castling = 0                     # corners that can't castle any more this game
 
     @property
     def turn_known(self) -> bool:
@@ -170,9 +173,9 @@ class PositionFilter:
         turns = self._moves_to(fen)
         if turns:
             if len(turns) == 1:
-                self._accept(_with_turn(fen, next(iter(turns))), MOVE, flipped)
+                self._accept(_with_turn(fen, next(iter(turns))), MOVE, flipped, by_move=True)
             else:
-                self._accept(fen, source, flipped)
+                self._accept(fen, source, flipped, by_move=True)
             return self._result()
 
         key = (_placement(fen), flipped)
@@ -213,8 +216,26 @@ class PositionFilter:
             self.fen, self.source = fen, source
         self._turn_pending = None
 
-    def _accept(self, fen: str, source: int, flipped: bool) -> None:
+    def _accept(self, fen: str, source: int, flipped: bool, by_move: bool = False) -> None:
         if _placement(fen) == chess.STARTING_BOARD_FEN:
             fen, source = _with_turn(fen, chess.WHITE), MOVE   # nobody has moved yet
+        if not by_move:
+            # A new game or a position jumped to: only its pieces tell what may castle.
+            self._no_castling = 0
+        fen = self._castling(fen)
         self.fen, self.source, self.flipped = fen, source, flipped
         self._pending = self._turn_pending = None
+
+    def _castling(self, fen: str) -> str:
+        """``fen`` without the castling that a king or rook move earlier in this game ruled out.
+
+        A screenshot only shows where the pieces stand now: a king that went e1-f1-e1
+        looks like it never moved. So every corner whose king or rook has been seen off
+        its start square is remembered, and stays without castling for the rest of the game.
+        """
+        board = chess.Board(fen)
+        board.castling_rights = chess.BB_CORNERS
+        possible = board.clean_castling_rights()
+        self._no_castling |= chess.BB_CORNERS & ~possible
+        board.castling_rights = possible & ~self._no_castling
+        return board.fen()
