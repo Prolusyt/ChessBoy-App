@@ -81,6 +81,8 @@ def test_service_reports_the_best_move():
 
 
 class _FakeAnalysis:
+    stopped = False
+
     def __init__(self, infos):
         self.infos = infos
         # python-chess keeps the latest info of every line, best line first

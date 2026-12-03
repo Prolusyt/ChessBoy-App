@@ -43,6 +43,8 @@ def test_lc0_gets_its_own_options_and_no_strength_limit():
 
 
 class _Analysis:
+    stopped = False
+
     def __init__(self, infos):
         self.infos = infos
 

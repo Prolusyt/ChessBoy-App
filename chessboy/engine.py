@@ -19,6 +19,13 @@ MAX_FAILURES = 2  # a position that crashed the engine this often is not tried a
 PV_PLIES = 10     # how much of the engine's line is kept (learn mode steps through it)
 LC0_START_TIMEOUT = 180.0   # seconds Lc0 may take to start and load its network
 
+# Windows process flags for the engines. They are console programs: without the first
+# flag, every engine started from the windowed app opens its own console window. The
+# second one lets everything else go first: an engine uses every core it is given, and
+# at normal priority reading the screen (and any game running) would wait in line.
+CREATE_NO_WINDOW = 0x08000000
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+
 
 @dataclass(frozen=True)
 class Evaluation:
@@ -80,7 +87,7 @@ class EvalService:
     """Runs analyses on worker threads and reports results through ``on_result``.
 
     Only positions marked as wanted are analysed; when a board changes, the
-    analysis of its old position is abandoned at the next engine update.
+    analysis of its old position is stopped at once.
     """
 
     def __init__(self, engine_path: str, on_result: Callable[[str, Evaluation], None],
@@ -107,6 +114,7 @@ class EvalService:
         self._cv = threading.Condition()
         self._wanted: list[str] = []          # FENs in priority order
         self._busy: set[str] = set()
+        self._running: dict[str, uci.Engine] = {}   # which engine is on which position
         self._failures: dict[str, int] = {}   # positions the engine crashed on
         self._cache: OrderedDict[str, Evaluation] = OrderedDict()
         self._stopping = False
@@ -120,6 +128,9 @@ class EvalService:
         with self._cv:
             self._wanted = list(dict.fromkeys(fens))
             cached = [(f, self._cache[f]) for f in self._wanted if f in self._cache]
+            for fen, engine in self._running.items():
+                if fen not in self._wanted:
+                    engine.stop_search()     # frees its cores for the new position
             self._cv.notify_all()
         for fen, ev in cached:
             self.on_result(fen, ev)
@@ -127,6 +138,8 @@ class EvalService:
     def close(self) -> None:
         with self._cv:
             self._stopping = True
+            for engine in self._running.values():
+                engine.stop_search()
             self._cv.notify_all()
         for t in self._threads:
             t.join(timeout=3)
@@ -165,9 +178,7 @@ class EvalService:
                 if engine is None:
                     kwargs = {}
                     if sys.platform == "win32":
-                        # Stockfish is a console program: without this, every engine started
-                        # from the windowed app opens its own console window.
-                        kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+                        kwargs["creationflags"] = CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
                     # Lc0 loads its network onto the graphics card when first asked:
                     # give it time, and do it now rather than inside the first search.
                     timeout = LC0_START_TIMEOUT if self.kind == "lc0" else 10.0
@@ -175,6 +186,8 @@ class EvalService:
                                                                  **kwargs)
                     engine.configure(engine_options(engine.options, self._options, self.elo))
                     engine.ping()
+                with self._cv:
+                    self._running[fen] = engine
                 self._analyse(engine, fen)
             except (uci.EngineError, uci.EngineTerminatedError, OSError,
                     TimeoutError) as exc:
@@ -191,6 +204,7 @@ class EvalService:
                 engine = None
             finally:
                 with self._cv:
+                    self._running.pop(fen, None)
                     self._busy.discard(fen)
                     self._cv.notify_all()
         if engine is not None:
@@ -218,7 +232,7 @@ class EvalService:
         multipv = self.multipv if self.multipv > 1 else None
         with engine.analysis(board, limit, multipv=multipv) as analysis:
             for info in analysis:
-                if not self._is_wanted(fen):
+                if analysis.stopped or not self._is_wanted(fen):
                     analysis.stop()
                     return
                 if info.get("multipv", 1) == 2:
@@ -255,6 +269,8 @@ class EvalService:
                     last = replace(last, second_move=second)
                 if depth >= min_depth:  # very shallow scores are noisy; don't flash them
                     self._store(fen, last)
+            if analysis.stopped:
+                return                   # cut off: what it had so far is not its final word
             if self.elo:
                 chosen = analysis.wait().move
                 final_move = chosen.uci() if chosen else None

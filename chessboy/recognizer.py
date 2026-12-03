@@ -12,6 +12,7 @@ exact piece set are added and preferred.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -352,9 +353,20 @@ def remove_overlays(crop: np.ndarray, light: np.ndarray, dark: np.ndarray) -> np
     return out.round().astype(np.uint8)
 
 
+MAX_CACHED_CELLS = 4096
+
+
 def board_features(crop: np.ndarray, light: np.ndarray | None = None,
-                   dark: np.ndarray | None = None) -> list[list[CellFeature]]:
+                   dark: np.ndarray | None = None,
+                   cache: dict[bytes, CellFeature] | None = None) -> list[list[CellFeature]]:
+    """The feature of every square, row by row.
+
+    ``cache`` keeps the features between calls: a move changes only a few squares,
+    so the others, being the same pixels as before, need not be worked out again.
+    """
     n = crop.shape[0] // 8
+    if cache is not None and len(cache) > MAX_CACHED_CELLS:
+        cache.clear()
     out = []
     for r in range(8):
         row = []
@@ -362,7 +374,16 @@ def board_features(crop: np.ndarray, light: np.ndarray | None = None,
             other = None
             if light is not None and dark is not None:
                 other = dark if (r + c) % 2 == 0 else light
-            row.append(cell_feature(crop[r * n:(r + 1) * n, c * n:(c + 1) * n], other))
+            cell = crop[r * n:(r + 1) * n, c * n:(c + 1) * n]
+            if cache is None:
+                row.append(cell_feature(cell, other))
+                continue
+            key = hashlib.blake2b(cell.tobytes(), digest_size=16).digest() + \
+                (b"" if other is None else np.asarray(other, np.float32).tobytes())
+            feature = cache.get(key)
+            if feature is None:
+                feature = cache[key] = cell_feature(cell, other)
+            row.append(feature)
         out.append(row)
     return out
 
@@ -448,6 +469,11 @@ class Recognition:
     flipped: bool                 # True when black is shown at the bottom
     turn_known: bool              # side to move was inferred from a highlight
     occupied: int
+    on_start_squares: bool = False   # exactly the squares of the initial position are occupied
+
+
+# (row, column) of the pieces in the initial position, the same for both orientations
+START_SQUARES = {(r, c) for r in (0, 1, 6, 7) for c in range(8)}
 
 
 def _split_colors(lums: list[float]) -> float:
@@ -465,14 +491,17 @@ def _split_colors(lums: list[float]) -> float:
 
 
 def recognize(crop: np.ndarray, bank: TemplateBank, light: np.ndarray, dark: np.ndarray,
-              orientation: str = "auto", default_turn: bool | None = None) -> Recognition:
+              orientation: str = "auto", default_turn: bool | None = None,
+              cache: dict[bytes, CellFeature] | None = None) -> Recognition:
     """Read the position. ``default_turn`` is the side to move when no highlight shows it;
-    None means the side at the bottom of the board (usually the one playing)."""
+    None means the side at the bottom of the board (usually the one playing).
+    ``cache`` speeds up reading the same board again, see :func:`board_features`."""
     crop = remove_overlays(crop, light, dark)
-    feats = board_features(crop, light, dark)
+    feats = board_features(crop, light, dark, cache)
     occ = [(r, c) for r in range(8) for c in range(8) if feats[r][c].occupied]
     if not occ:
         return Recognition(None, False, False, 0)
+    at_start = set(occ) == START_SQUARES
 
     thr = _split_colors([feats[r][c].luminance for r, c in occ])
     occ_feats = [feats[r][c] for r, c in occ]
@@ -520,7 +549,7 @@ def recognize(crop: np.ndarray, bank: TemplateBank, light: np.ndarray, dark: np.
             # No piece looks like this side's king, and the best stand-in has the same
             # artwork as another of its pieces (say, a pawn): the king was misread.
             # Better no reading than a made-up position with nonsense best moves.
-            return Recognition(None, flipped, False, len(occ))
+            return Recognition(None, flipped, False, len(occ), at_start)
         for rc in kings:
             if rc != king:
                 d = dists[rc].copy()
@@ -543,8 +572,8 @@ def recognize(crop: np.ndarray, bank: TemplateBank, light: np.ndarray, dark: np.
         board.turn = not board.turn
         turn_known = True
     if not board.is_valid() or not plausible_material(board):
-        return Recognition(None, flipped, turn_known, len(occ))
-    return Recognition(board, flipped, turn_known, len(occ))
+        return Recognition(None, flipped, turn_known, len(occ), at_start)
+    return Recognition(board, flipped, turn_known, len(occ), at_start)
 
 
 def plausible_material(board: chess.Board) -> bool:
@@ -678,8 +707,7 @@ def learn_from_start_position(crop: np.ndarray, light=None, dark=None):
         crop = remove_overlays(crop, light, dark)
     feats = board_features(crop, light, dark)
     occupied = {(r, c) for r in range(8) for c in range(8) if feats[r][c].occupied}
-    expected = {(r, c) for r in (0, 1, 6, 7) for c in range(8)}
-    if occupied != expected:
+    if occupied != START_SQUARES:
         return None
     top = np.mean([feats[r][c].luminance for r in (0, 1) for c in range(8)])
     bottom = np.mean([feats[r][c].luminance for r in (6, 7) for c in range(8)])

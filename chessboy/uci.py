@@ -2,7 +2,8 @@
 
 Only what ChessBoy needs: start the engine, set options, analyse one position
 at a time and read its ``info`` lines while it thinks. Every call blocks the
-calling thread; one :class:`Engine` belongs to one worker thread.
+calling thread; one :class:`Engine` belongs to one worker thread. Only
+:meth:`Engine.stop_search` may be called from another thread.
 """
 
 from __future__ import annotations
@@ -204,6 +205,8 @@ class Engine:
         self.name = ""
         self._lines: queue.Queue[str | None] = queue.Queue()
         self._stderr: deque[str] = deque(maxlen=20)   # last error lines, for messages
+        self._search_lock = threading.Lock()
+        self._search: Analysis | None = None          # the search that is running
         threading.Thread(target=self._read_stdout, daemon=True).start()
         threading.Thread(target=self._read_stderr, daemon=True).start()
 
@@ -291,9 +294,24 @@ class Engine:
             go += ["movetime", str(max(1, int(limit.time * 1000)))]
         if len(go) == 1:
             go.append("infinite")
-        self._send(" ".join(go))
         budget = (limit.time or 0) + self.timeout
-        return Analysis(self, board.copy(stack=False), budget)
+        with self._search_lock:
+            self._send(" ".join(go))
+            self._search = Analysis(self, board.copy(stack=False), budget)
+            return self._search
+
+    def stop_search(self) -> None:
+        """End the running search, if any. May be called from any thread.
+
+        A deep search can be silent for a second or more, so the thread reading it
+        would notice only then that nobody wants its result any more.
+        """
+        with self._search_lock:
+            if self._search is not None:
+                try:
+                    self._search.send_stop()
+                except EngineTerminatedError:
+                    pass                     # the reading thread notices and reports it
 
     def quit(self) -> None:
         try:
@@ -325,7 +343,7 @@ class Analysis:
         self._deadline = time.monotonic() + budget
         self._best: BestMove | None = None
         self._lines: dict[int, dict] = {}         # latest info per line (multipv rank)
-        self._stopped = False
+        self.stopped = False                      # cut off before it was done
 
     def __enter__(self) -> "Analysis":
         return self
@@ -344,8 +362,10 @@ class Analysis:
             line = self.engine._read(max(0.01, self._deadline - time.monotonic()))
             if line.startswith("bestmove"):
                 words = line.split()
-                self._best = BestMove(_move_or_none(words[1] if len(words) > 1 else None),
-                                      _move_or_none(words[3] if len(words) > 3 else None))
+                with self.engine._search_lock:    # from here on "stop" would hit the next search
+                    self.engine._search = None
+                    self._best = BestMove(_move_or_none(words[1] if len(words) > 1 else None),
+                                          _move_or_none(words[3] if len(words) > 3 else None))
                 return
             if line.startswith("info "):
                 info = parse_info(line, self.board)
@@ -356,8 +376,13 @@ class Analysis:
                 yield info
 
     def stop(self) -> None:
-        if not self._stopped and self._best is None:
-            self._stopped = True
+        with self.engine._search_lock:
+            self.send_stop()
+
+    def send_stop(self) -> None:
+        """Ask the engine to finish now. The caller holds the engine's search lock."""
+        if not self.stopped and self._best is None:
+            self.stopped = True
             self.engine._send("stop")
             # A stopped search still runs to "bestmove"; give it a fresh moment.
             self._deadline = time.monotonic() + self.engine.timeout
