@@ -18,17 +18,19 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from . import autostart, stockfish_fetch, style_engines
 from .lc0 import find_lc0, lc0_dir
 from .config import Config, data_dir
-from .engine import EvalService, Evaluation
+from .engine import AHEAD_DEPTH, EvalService, Evaluation
 from .learn_panel import LearnPanel
 from .overlay import BarState, OverlayManager
 from .privacy import RedactingFormatter
 from .scanner import FoundBoard, Scanner, ScreenGeometry
-from .stability import PositionFilter
+from .stability import PositionFilter, next_fen
 from .teacher import Explanation, explain, threat_fen
 
 log = logging.getLogger(__name__)
 
-BOARD_GRACE_S = 0.7  # a board missed by a scan or two (e.g. while an arrow is drawn) keeps its bar
+PEEK_PAUSE_MS = 20   # between two quick looks at the known boards (never less than one took)
+SETTLE_S = 0.15      # how long a scan that is due waits for a moving piece
+BOARD_GRACE_S = 0.9  # a board missed by a scan or two (e.g. while an arrow is drawn) keeps its bar
 
 # Choices for the strength of the suggested move (Elo; 0 = full strength).
 STRENGTH_LEVELS = [
@@ -80,9 +82,37 @@ class ScanThread(QThread):
                 self.boards_found.emit(boards)
                 if learn:
                     self.learned.emit(learned)
-            elapsed = (time.monotonic() - started) * 1000
-            self.msleep(max(30, int(self.cfg.scan_interval_ms - elapsed)))
+            self._watch(scanner, started + self.cfg.scan_interval_ms / 1000)
         scanner.close()
+
+    def _watch(self, scanner: Scanner, until: float) -> None:
+        """Wait for the next scan at ``until``, but report a move on a known board at once."""
+        pause = PEEK_PAUSE_MS / 1000
+        while not self._stop:
+            if not (self.enabled and self.screens):
+                self.msleep(50)
+                if (self.enabled and self.screens) or time.monotonic() >= until:
+                    return       # switched on again: scan first, the boards may have changed
+                continue
+            if self.learn_requested:
+                return
+            self.msleep(int(pause * 1000))
+            started = time.monotonic()
+            try:
+                boards = scanner.peek(list(self.screens))
+            except Exception:  # noqa: BLE001 - the next scan meets it again and logs it
+                self.msleep(max(30, int((until - started) * 1000)))
+                return
+            if boards is not None:
+                self.boards_found.emit(boards)
+            now = time.monotonic()
+            # A piece that is moving when the scan is due is waited for a little: in between
+            # it seems to stand on squares it only passes.
+            if now >= (until + SETTLE_S if scanner.unsettled else until):
+                return
+            # Something moved: look again at once, reading it took long enough. Otherwise
+            # never spend most of the time looking, however big the boards are.
+            pause = 0.005 if scanner.unsettled else max(PEEK_PAUSE_MS / 1000, now - started)
 
 
 class EngineBridge(QObject):
@@ -92,6 +122,10 @@ class EngineBridge(QObject):
     style_failed = Signal(str, str)    # aggressive engine key, error
     failed = Signal(str)
     status = Signal(str)
+
+
+def _tells_next_moves(ev: Evaluation) -> bool:
+    return ev.final or ev.depth >= AHEAD_DEPTH
 
 
 def tray_icon() -> QIcon:
@@ -279,10 +313,24 @@ class App(QObject):
     def _on_result(self, fen: str, ev: Evaluation) -> None:
         self.evals[fen] = ev
         self._refresh_overlays()
+        if self.engine is not None and _tells_next_moves(ev):
+            self.engine.set_ahead(self._likely_fens())   # now it is known what will probably be played
 
     def _push_wanted(self) -> None:
         if self.engine is not None:
             self.engine.set_wanted(self._wanted_fens())
+
+    def _likely_fens(self) -> list[str]:
+        """Positions after the engine's favourite moves on the biggest board."""
+        readable = [b for b in self.boards.values() if b.fen]
+        if not self.cfg.think_ahead or not readable:
+            return []
+        fen = max(readable, key=lambda b: b.size).fen
+        ev = self.evals.get(fen)
+        if ev is None or not _tells_next_moves(ev):
+            return []
+        moves = dict.fromkeys(m for m in (ev.best_move, ev.second_move, *ev.pv[:1]) if m)
+        return [f for f in (next_fen(fen, m) for m in moves) if f]
 
     def _wanted_fens(self) -> list[str]:
         """Positions to analyse: every board, then (learn mode) the opponent's threat."""
@@ -514,6 +562,11 @@ class App(QObject):
         self.learn_action.toggled.connect(self._set_learn_mode)
         menu.addAction(self.learn_action)
 
+        ahead_action = QAction("Think ahead (faster arrows, more processor use)", menu, checkable=True)
+        ahead_action.setChecked(self.cfg.think_ahead)
+        ahead_action.toggled.connect(self._set_think_ahead)
+        menu.addAction(ahead_action)
+
         whose_menu = menu.addMenu("Best move for")
         group_w = QActionGroup(whose_menu)
         for value, text in (("bottom", "The side at the bottom (my moves)"),
@@ -633,6 +686,11 @@ class App(QObject):
         self._set_cfg("show_second_move", on)
         if self.engine is not None:   # searching two lines is a different search: restart
             self._on_engine_ready(self._engine_path, self.engine_name, self._engine_kind)
+
+    def _set_think_ahead(self, on: bool) -> None:
+        self._set_cfg("think_ahead", on)
+        if self.engine is not None:
+            self.engine.set_ahead(self._likely_fens())
 
     def _set_best_move_for(self, value: str) -> None:
         self._set_cfg("best_move_for", value)

@@ -80,6 +80,7 @@ Left-click the tray icon to turn ChessBoy on or off. Right-click it for the menu
 | Show evaluation bars | On/off switch (same as left-clicking the icon). |
 | Show best move as an arrow | The engine's best move as a blue arrow. |
 | Also show the second-best move (red) | The engine's second choice as a red arrow. |
+| Think ahead | While nothing else is to do, the engine works out the likeliest next positions, so their best move is there at once. Turn it off to save processor time. |
 | Learn mode: explain moves and threats | See [Learn mode](#learn-mode). |
 | Best move for | Only your moves (the side at the bottom, default), or whoever is to move. |
 | Engine | Stockfish (processor), Leela Chess Zero (graphics card), or one of the [aggressive engines](#aggressive-engines). |
@@ -175,9 +176,10 @@ so and uses Stockfish instead.
 | `lc0_backend` | `""` | Force an Lc0 backend such as `cuda-fp16`; empty lets Lc0 choose. |
 | `engine_elo` | 0 | Strength of the suggested moves in Elo (about 1320–3190); 0 = full strength. |
 | `show_best_move` / `show_second_move` | true / true | Blue and red arrows. |
+| `think_ahead` | true | Work out the likeliest next positions in idle time. |
 | `best_move_for` | `"bottom"` | `bottom` (your side) or `to_move`. |
 | `learn_mode` | false | Learn mode on or off. |
-| `scan_interval_ms` | 350 | How often the screen is scanned. |
+| `scan_interval_ms` | 350 | How often the screen is scanned. Moves on a board that was found are noticed in between. |
 | `min_board_px` | 96 | Ignore boards smaller than this. |
 | `bar_width` | 0 | Bar width in pixels; 0 scales it with the board. |
 

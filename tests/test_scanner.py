@@ -17,7 +17,7 @@ if renderer() is None:
 
 import chessboy.recognizer as recognizer  # noqa: E402
 import chessboy.scanner as scanner_mod  # noqa: E402
-from chessboy.scanner import FULL_SCAN_S, SEARCH_S, Scanner, ScreenGeometry  # noqa: E402
+from chessboy.scanner import FULL_SCAN_S, MOVE_S, SEARCH_S, Scanner, ScreenGeometry  # noqa: E402
 
 ITALIAN = "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4"
 AFTER_D3 = "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/3P1N2/PPP2PPP/RNBQK2R b KQkq - 0 4"
@@ -62,6 +62,7 @@ def desk(tmp_path, monkeypatch):
     d = SimpleNamespace(scanner=scanner, screen=scanner._sct, img=img, clock=clock,
                         screens=[ScreenGeometry(1920, 0, w // 2, h // 2)])   # 200 % scaling
     d.scan = lambda **kw: scanner.scan(d.screens, **kw)[0]
+    d.peek = lambda: scanner.peek(d.screens)
     return d
 
 
@@ -169,6 +170,121 @@ def test_learning_and_a_changed_screen_layout_look_at_everything(desk):
     desk.screens = [ScreenGeometry(1920, 0, desk.img.shape[1], desk.img.shape[0])]
     desk.scan()
     assert desk.screen.was_full()
+
+
+def test_a_quick_look_reports_a_move_once_it_has_come_to_rest(desk):
+    before = desk.scan()
+    assert desk.peek() is None and not desk.scanner.unsettled
+    paste(desk.img, render_board(AFTER_D3, 60), 300, 100)
+    assert desk.peek() is None and desk.scanner.unsettled     # may still be moving
+    after = desk.peek()
+    assert placements(after) == [AFTER_D3.split()[0]]
+    assert (after[0].x, after[0].y, after[0].size) == (before[0].x, before[0].y, before[0].size)
+    assert desk.peek() is None and not desk.scanner.unsettled   # reported once
+    w, h = desk.screen.areas[-1]
+    assert w < 500 and h < 500                                  # only the board itself (480 px)
+    assert placements(desk.scan()) == [AFTER_D3.split()[0]]
+
+
+def test_a_piece_sliding_past_other_squares_is_not_reported_there(desk):
+    start, passing, end = ("6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1", "6k1/5ppp/8/8/R7/8/5PPP/6K1 b - - 0 1",
+                           "R5k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1")
+    paste(desk.img, render_board(start, 60), 300, 100)
+    desk.scan()
+    seen = []
+    for fen in (passing, end, end):
+        paste(desk.img, render_board(fen, 60), 300, 100)
+        seen += desk.peek() or []
+    assert placements(seen) == [end.split()[0]]
+
+
+def test_a_quick_look_ignores_what_changes_around_the_board(desk):
+    desk.scan()
+    desk.img[:90, :] = 0
+    desk.img[100:580, 800:] = 30
+    assert desk.peek() is None and not desk.scanner.unsettled
+
+
+def test_a_quick_look_leaves_a_board_it_cannot_read_to_the_next_scan(desk):
+    desk.scan()
+    desk.img[90:590, 290:790] = 128        # closed
+    assert desk.peek() is None
+    assert desk.peek() is None and not desk.scanner.unsettled
+    assert desk.scan() == []
+    assert desk.peek() is None             # nothing to look at
+
+
+def test_a_quick_look_sees_moves_on_either_of_two_boards(desk):
+    paste(desk.img, render_board(ENDGAME, 30), 20, 100)
+    desk.scan()
+    paste(desk.img, render_board(AFTER_D3, 60), 300, 100)
+    desk.peek()
+    assert placements(desk.peek()) == sorted([ENDGAME.split()[0], AFTER_D3.split()[0]])
+
+
+def test_a_board_that_never_rests_does_not_hold_up_another_one(desk, monkeypatch):
+    paste(desk.img, render_board(ENDGAME, 30), 20, 100)
+    desk.scan()
+    for i in range(5):                                     # a video on the small board
+        desk.img[200:220, 20:40] = i * 20
+        desk.clock[0] += MOVE_S / 3.5
+        assert desk.peek() is None
+        assert desk.scanner.unsettled == (i < 4)           # then it is no move any more
+    paste(desk.img, render_board(AFTER_D3, 60), 300, 100)
+    desk.img[200:220, 20:40] = 150
+    desk.peek()
+    reads = []
+    real = scanner_mod.recognize
+    monkeypatch.setattr(scanner_mod, "recognize", lambda *a: reads.append(1) or real(*a))
+    desk.img[200:220, 20:40] = 200
+    assert placements(desk.peek()) == sorted([ENDGAME.split()[0], AFTER_D3.split()[0]])
+    assert not reads                                       # no effort for the video
+
+
+def test_a_video_on_a_board_stays_known_as_one_over_scans(desk, monkeypatch):
+    desk.scan()
+    reads = []
+    real = scanner_mod.recognize
+    monkeypatch.setattr(scanner_mod, "recognize", lambda *a: reads.append(1) or real(*a))
+    for i in range(12):
+        desk.img[330:350, 530:550] = i * 20
+        desk.clock[0] += MOVE_S / 5
+        if i % 4 == 3:                                     # a scan before MOVE_S is over
+            desk.scan()
+            reads.clear()
+        else:
+            desk.peek()
+    assert not reads and not desk.scanner.unsettled
+    desk.peek()                                            # at rest: now it is read
+    assert len(reads) <= 1
+    desk.img[330:350, 530:550] = 5                         # and the next change is a move again
+    desk.peek()
+    assert desk.scanner.unsettled
+
+
+def test_a_board_that_cannot_be_read_does_not_slow_down_another_one(desk):
+    paste(desk.img, render_board("8/8/8/2p5/3P4/8/8/8 w - - 0 1", 30), 20, 100)   # no kings
+    assert [b.fen is None for b in desk.scan()].count(True) == 1
+    paste(desk.img, render_board(AFTER_D3, 60), 300, 100)
+    desk.peek()
+    boards = desk.peek()
+    assert sorted(b.fen.split()[0] if b.fen else "" for b in boards) == ["", AFTER_D3.split()[0]]
+
+
+def test_a_piece_set_is_learned_by_a_scan_and_never_from_a_quick_look(desk, monkeypatch):
+    start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+    desk.scan()
+    learned = []
+    monkeypatch.setattr(desk.scanner, "learn", lambda crop, region: learned.append(1) and False)
+    monkeypatch.setattr(scanner_mod, "_reads_as_start", lambda rec: False)   # an unfamiliar set
+    paste(desk.img, render_board(start, 60), 300, 100)
+    desk.peek()
+    desk.peek()
+    assert not learned
+    desk.scan()
+    assert len(learned) == 1
+    desk.scan()
+    assert len(learned) == 1                               # tried once, not in every scan
 
 
 def test_after_a_move_only_the_changed_squares_are_read_again(desk, monkeypatch):

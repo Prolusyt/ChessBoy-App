@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 from . import chesscore as chess
@@ -36,6 +37,8 @@ class CellFeature:
     height: float = 0.0                # bbox height / cell size
     luminance: float = 0.0             # mean brightness of the piece interior
     bg: np.ndarray = field(default_factory=lambda: np.zeros(3, np.float32))
+    # The silhouette's distance to every template of a bank, kept with the bank it is for.
+    matched: "tuple[TemplateBank, np.ndarray] | None" = field(default=None, repr=False, compare=False)
 
 
 def _background(cell: np.ndarray) -> tuple[np.ndarray, float]:
@@ -132,9 +135,16 @@ def _square_colors(n: int, light: np.ndarray, dark: np.ndarray) -> tuple[np.ndar
 
     The top-left square is light in either orientation.
     """
+    return _square_colors_cached(n, np.asarray(light, np.float32).tobytes(),
+                                 np.asarray(dark, np.float32).tobytes())
+
+
+@lru_cache(maxsize=16)
+def _square_colors_cached(n: int, light: bytes, dark: bytes) -> tuple[np.ndarray, np.ndarray]:
     tiles = (np.add.outer(np.arange(8), np.arange(8)) % 2).astype(bool)
     dark_sq = np.repeat(np.repeat(tiles, n, axis=0), n, axis=1)
-    expect = np.where(dark_sq[..., None], np.asarray(dark, np.float32), np.asarray(light, np.float32))
+    expect = np.where(dark_sq[..., None], np.frombuffer(dark, np.float32), np.frombuffer(light, np.float32))
+    expect.flags.writeable = dark_sq.flags.writeable = False     # shared between calls
     return expect, dark_sq
 
 
@@ -189,12 +199,9 @@ def find_overlays(crop: np.ndarray, light: np.ndarray, dark: np.ndarray) -> list
     lv, dv = np.asarray(light, np.float32), np.asarray(dark, np.float32)
     v = lv - dv
     grow = np.ones((3, 3), np.uint8)
-    near_l = [cv2.dilate((cand & ~dark_sq & (np.linalg.norm(px - c, axis=2) < 8)).astype(np.uint8),
-                         grow, iterations=3).astype(bool) for c in tints_l]
-    on_d = [cand & dark_sq & (np.linalg.norm(px - c, axis=2) < 8) for c in tints_d]
     found: list[tuple[np.ndarray, float]] = []
-    for cl, near in zip(tints_l, near_l):
-        for cd, on in zip(tints_d, on_d):
+    for cl in tints_l:
+        for cd in tints_d:
             diff = cl - cd
             t = float(diff @ v / max(float(v @ v), 1.0))
             if not 0.05 <= t <= 1 - OVERLAY_MIN_ALPHA:
@@ -203,6 +210,9 @@ def find_overlays(crop: np.ndarray, light: np.ndarray, dark: np.ndarray) -> list
                 continue
             # One drawing crosses from a light square straight into a dark one, so its two
             # tints touch along the square edge; unrelated tints elsewhere don't.
+            near = cv2.dilate((cand & ~dark_sq & (np.linalg.norm(px - cl, axis=2) < 8)).astype(np.uint8),
+                              grow, iterations=3).astype(bool)
+            on = cand & dark_sq & (np.linalg.norm(px - cd, axis=2) < 8)
             if (near & on).sum() < max(3, n // 8):
                 continue
             a = 1 - t
@@ -260,7 +270,23 @@ def remove_check_glow(crop: np.ndarray, light: np.ndarray, dark: np.ndarray) -> 
     """
     n = crop.shape[0] // 8
     expect, _ = _square_colors(n, light, dark)
-    px = crop.astype(np.float32)
+    # A glow is a big soft spot: every fourth pixel is enough to see which squares may have one.
+    _, strong = _check_glow(crop[::4, ::4], expect[::4, ::4])
+    share = strong.reshape(8, n // 4, 8, n // 4).mean(axis=(1, 3))
+    out = crop
+    for r, c in np.argwhere(share >= CHECK_GLOW_MIN_SHARE / 2):
+        cell = (slice(r * n, (r + 1) * n), slice(c * n, (c + 1) * n))
+        glow, strong = _check_glow(crop[cell], expect[cell])
+        if strong.mean() >= CHECK_GLOW_MIN_SHARE:
+            if out is crop:
+                out = crop.copy()
+            out[cell][glow] = expect[cell][glow].astype(np.uint8)
+    return out
+
+
+def _check_glow(img: np.ndarray, expect: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Which pixels are their square's colour mixed with red, and which of them strongly."""
+    px = img.astype(np.float32)
     base = np.maximum(expect, 1.0)
     a_g = 1.0 - px[..., 1] / base[..., 1]
     a_b = 1.0 - px[..., 2] / base[..., 2]
@@ -271,15 +297,7 @@ def remove_check_glow(crop: np.ndarray, light: np.ndarray, dark: np.ndarray) -> 
     model = (1 - a)[..., None] * expect
     model[..., 0] += a * red
     glow = (np.linalg.norm(px - model, axis=2) < 14) & (a > 0.04)
-    strong = glow & (a > 0.3)
-    out = crop.copy()
-    for r in range(8):
-        for c in range(8):
-            cell = (slice(r * n, (r + 1) * n), slice(c * n, (c + 1) * n))
-            if strong[cell].mean() >= CHECK_GLOW_MIN_SHARE:
-                block = out[cell]
-                block[glow[cell]] = expect[cell][glow[cell]].astype(np.uint8)
-    return out
+    return glow, glow & (a > 0.3)
 
 
 def remove_overlays(crop: np.ndarray, light: np.ndarray, dark: np.ndarray) -> np.ndarray:
@@ -419,8 +437,7 @@ class TemplateBank:
 
         ``relh`` holds each piece's height relative to the tallest piece on the board.
         """
-        x = np.stack([f.sil.reshape(-1) for f in feats])
-        d = _sil_distance(x, self.sil)
+        d = self._sil_distances(feats)
         asp = np.log(np.maximum(np.array([f.aspect for f in feats], np.float32), 1e-3))
         d += 0.08 * np.abs(asp[:, None] - np.log(np.maximum(self.aspect, 1e-3))[None, :])
         d += 0.6 * np.abs(np.asarray(relh, np.float32)[:, None] - self.relh[None, :])
@@ -432,6 +449,19 @@ class TemplateBank:
             if sel.any():
                 out[:, t] = d[:, sel].min(axis=1)
         return out
+
+    def _sil_distances(self, feats: list[CellFeature]) -> np.ndarray:
+        """Distance of every silhouette to every template, (n, templates).
+
+        By far the slowest part of reading a board, so each feature keeps its row: after
+        a move only the pieces on changed squares are compared again.
+        """
+        new = [f for f in feats if f.matched is None or f.matched[0] is not self]
+        if new:
+            rows = _sil_distance(np.stack([f.sil.reshape(-1) for f in new]), self.sil)
+            for f, row in zip(new, rows):
+                f.matched = (self, row)
+        return np.stack([f.matched[1] for f in feats])
 
 
 def _sil_distance(a: np.ndarray, b: np.ndarray) -> np.ndarray:

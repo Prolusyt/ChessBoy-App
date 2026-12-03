@@ -1,7 +1,7 @@
 import chessboy.chesscore as chess
 
 from chessboy.recognizer import plausible_material
-from chessboy.stability import CONFIRM_S, HOLD_S, PositionFilter, follows_by_move
+from chessboy.stability import next_fen, CONFIRM_S, HOLD_S, PositionFilter, follows_by_move
 
 START = chess.STARTING_FEN
 AFTER_E4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
@@ -61,3 +61,22 @@ def test_plausible_material():
     assert not plausible_material(chess.Board(
         "r1b2nk1/pp2nNpp/2p1nn2/4NN2/4Nn2/5N2/PPPnNrPP/2KR1B1R w - - 0 1"))
     assert not plausible_material(chess.Board("rnbqkbnr/pppppppp/8/8/8/5B2/PPPPPPPP/RNBQKBNR w - - 0 1"))
+
+
+def test_the_position_thought_ahead_is_the_one_that_will_be_shown():
+    """Through a game with both castlings, a promotion and captured rooks."""
+    moves = ("e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 e1g1 d7d6 d2d4 c8g4 d4c5 d8f6 c5d6 e8c8 d6c7 g4f3 "
+             "c7d8q c6d8 g2f3 f6f3 d1f3 g8f6").split()
+    board = chess.Board()
+    filt = PositionFilter()
+    shown, _, _ = filt.update(board.fen(), False, False, 0.0)
+    for i, move in enumerate(moves, 1):
+        expected = next_fen(shown, move)
+        board.push(chess.Move.from_uci(move))
+        read = chess.Board(None)                 # what a screenshot tells: only the pieces
+        for square in chess.SQUARES:
+            if board.piece_at(square):
+                read.set_piece_at(square, board.piece_at(square))
+        shown, _, _ = filt.update(read.fen(), False, False, float(i))
+        assert shown == expected, move
+    assert next_fen(shown, "a1a8") is None

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import sys
 import threading
 from collections import OrderedDict
@@ -16,6 +17,7 @@ from . import uci
 log = logging.getLogger(__name__)
 
 MAX_FAILURES = 2  # a position that crashed the engine this often is not tried again
+AHEAD_DEPTH = 14  # searched this deep, a position's best moves are good enough to think ahead from
 PV_PLIES = 10     # how much of the engine's line is kept (learn mode steps through it)
 LC0_START_TIMEOUT = 180.0   # seconds Lc0 may take to start and load its network
 
@@ -87,7 +89,8 @@ class EvalService:
     """Runs analyses on worker threads and reports results through ``on_result``.
 
     Only positions marked as wanted are analysed; when a board changes, the
-    analysis of its old position is stopped at once.
+    analysis of its old position is stopped at once. Idle engines work on positions
+    that will probably come next, so that their result is there the moment they do.
     """
 
     def __init__(self, engine_path: str, on_result: Callable[[str, Evaluation], None],
@@ -113,13 +116,21 @@ class EvalService:
         self._options.update(extra_options or {})
         self._cv = threading.Condition()
         self._wanted: list[str] = []          # FENs in priority order
+        self._ahead: list[str] = []           # likely next positions, for idle engines
         self._busy: set[str] = set()
         self._running: dict[str, uci.Engine] = {}   # which engine is on which position
         self._failures: dict[str, int] = {}   # positions the engine crashed on
         self._cache: OrderedDict[str, Evaluation] = OrderedDict()
         self._stopping = False
-        self._threads = [threading.Thread(target=self._run, name=f"engine-{i}", daemon=True)
-                         for i in range(max(1, workers))]
+        # Can all engines search at once without slowing each other down? Two threads that
+        # share a core (there are usually half as many cores as processors) do.
+        self._room = kind != "lc0" and workers * threads <= (os.cpu_count() or 1) // 2
+        # Every engine remembers what it searched, which makes the next position of the same
+        # game much quicker. So the engine used last gets the next position if it is free.
+        self._order = list(range(max(1, workers)))           # engines, last used first
+        self._on: dict[int, str] = {}                        # what each of them works on
+        self._threads = [threading.Thread(target=self._run, args=(i,), name=f"engine-{i}", daemon=True)
+                         for i in self._order]
         for t in self._threads:
             t.start()
 
@@ -127,13 +138,24 @@ class EvalService:
         """Positions currently on screen. Cached results are reported immediately."""
         with self._cv:
             self._wanted = list(dict.fromkeys(fens))
+            self._ahead = []
             cached = [(f, self._cache[f]) for f in self._wanted if f in self._cache]
-            for fen, engine in self._running.items():
-                if fen not in self._wanted:
-                    engine.stop_search()     # frees its cores for the new position
+            self._stop_useless()
             self._cv.notify_all()
         for fen, ev in cached:
             self.on_result(fen, ev)
+
+    def set_ahead(self, fens: list[str]) -> None:
+        """Positions that will probably be on screen next, to work out in idle time."""
+        with self._cv:
+            self._ahead = list(dict.fromkeys(fens))
+            self._stop_useless()
+            self._cv.notify_all()
+
+    def _stop_useless(self) -> None:
+        for fen, engine in self._running.items():
+            if not self._has_use(fen):
+                engine.stop_search()         # frees its cores for the new position
 
     def close(self) -> None:
         with self._cv:
@@ -144,21 +166,47 @@ class EvalService:
         for t in self._threads:
             t.join(timeout=3)
 
-    def _next_job(self) -> str | None:
+    def _done(self, fen: str) -> bool:
+        return (fen in self._cache and self._cache[fen].final) or \
+            self._failures.get(fen, 0) >= MAX_FAILURES
+
+    def _has_use(self, fen: str) -> bool:
+        """Should ``fen`` be searched now? Likely positions must not hold up those on screen."""
+        return fen in self._wanted or \
+            (fen in self._ahead and all(self._done(f) or self._well_under_way(f) for f in self._wanted))
+
+    def _well_under_way(self, fen: str) -> bool:
+        return self._room and fen in self._busy and fen in self._cache \
+            and self._cache[fen].depth >= AHEAD_DEPTH
+
+    def _open_jobs(self) -> list[str]:
+        jobs = [f for f in self._wanted if not self._done(f) and f not in self._busy]
+        ahead = [f for f in self._ahead if not self._done(f) and f not in self._busy and self._has_use(f)]
+        if not self._room:           # one at a time, or they take the cores from each other
+            ahead = [] if any(self._has_use(f) for f in self._busy) else ahead[:1]
+        return jobs + [f for f in ahead if f not in jobs]
+
+    def _next_job(self, worker: int) -> str | None:
         with self._cv:
             while not self._stopping:
-                for fen in self._wanted:
-                    done = (fen in self._cache and self._cache[fen].final) or \
-                        self._failures.get(fen, 0) >= MAX_FAILURES
-                    if not done and fen not in self._busy:
-                        self._busy.add(fen)
-                        return fen
+                # An engine that was just told to stop is free in a moment, so it counts. One
+                # that is still starting can take long, so it doesn't.
+                free = [w for w in self._order if w not in self._on or
+                        (self._on[w] in self._running and not self._has_use(self._on[w]))]
+                jobs = self._open_jobs()
+                if free.index(worker) < len(jobs):
+                    fen = jobs[0]
+                    self._busy.add(fen)
+                    self._on[worker] = fen
+                    self._order.remove(worker)
+                    self._order.insert(0, worker)
+                    return fen
                 self._cv.wait()
         return None
 
     def _is_wanted(self, fen: str) -> bool:
         with self._cv:
-            return fen in self._wanted and not self._stopping
+            return not self._stopping and self._has_use(fen)
 
     def _store(self, fen: str, ev: Evaluation) -> None:
         with self._cv:
@@ -166,12 +214,14 @@ class EvalService:
             self._cache.move_to_end(fen)
             while len(self._cache) > 5000:
                 self._cache.popitem(last=False)
-        self.on_result(fen, ev)
+            shown = fen in self._wanted      # otherwise set_wanted reports it once it is
+        if shown:
+            self.on_result(fen, ev)
 
-    def _run(self) -> None:
+    def _run(self, worker: int) -> None:
         engine = None
         while True:
-            fen = self._next_job()
+            fen = self._next_job(worker)
             if fen is None:
                 break
             try:
@@ -206,6 +256,7 @@ class EvalService:
                 with self._cv:
                     self._running.pop(fen, None)
                     self._busy.discard(fen)
+                    self._on.pop(worker, None)
                     self._cv.notify_all()
         if engine is not None:
             engine.quit()
@@ -221,6 +272,11 @@ class EvalService:
         limit = uci.Limit(time=self.max_time) if lc0 else \
             uci.Limit(depth=self.depth, time=self.max_time)
         min_depth = 1 if lc0 else 8
+        with self._cv:
+            earlier = self._cache.get(fen)
+        if earlier is not None and not lc0:
+            # Searched before and cut off: what is known already is better than a new start.
+            min_depth = max(min_depth, earlier.depth)
         last_nodes = 0
         last_depth = 0
         last: Evaluation | None = None

@@ -63,6 +63,9 @@ class Config:
     # Learn mode: explain the best move, show the opponent's threat and loose pieces,
     # and step through the engine's line in a panel beside the biggest board.
     learn_mode: bool = False
+    # While nothing else is to do, let the engines work out the likeliest next positions,
+    # so that their best move is there at once. Uses more processor time.
+    think_ahead: bool = True
     # Strength (Elo) of the suggested move; 0 = full strength. Stockfish accepts
     # roughly 1320..3190. The evaluation bar always uses full strength.
     engine_elo: int = 0

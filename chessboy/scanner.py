@@ -8,15 +8,19 @@ Reading all of a big screen several times a second is slow, so once boards are
 found only the part of the screen around them is captured. The whole screen is
 looked at again every ``FULL_SCAN_S`` seconds for new boards, and at once when a
 known board is no longer where it was.
+
+Between scans, ``Scanner.peek()`` only checks whether the pixels of the known boards
+changed, and reads them as soon as a move has come to rest.
 """
 
 from __future__ import annotations
 
 import hashlib
 import logging
+import sys
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from . import chesscore as chess
 import cv2
@@ -33,6 +37,7 @@ LEARNED_FILE = "learned_pieces.npz"
 FULL_SCAN_S = 1.5   # while boards are followed, look for new ones this often
 IMAGE_THREADS = 8   # more only burn processor time: the pictures are too small to share out further
 SEARCH_S = 1.0      # after losing one of them, look everywhere for this long
+MOVE_S = 0.4        # a move takes no longer than this; what keeps changing is being dragged or a video
 
 
 @dataclass
@@ -69,6 +74,8 @@ class _View:
     top: int
     px_per_unit: float
     scale: float                 # the GUI's logical size of one unit
+    area: dict                   # what was captured, for capturing it again
+    raw: np.ndarray              # the picture as captured (``img`` is its RGB version)
 
     def place(self, region: BoardRegion) -> tuple[float, float, float]:
         """(x, y, size) on the screen, in units."""
@@ -77,6 +84,38 @@ class _View:
 
     def places(self) -> list[tuple[float, float, float]]:
         return [self.place(r) for r in self.regions]
+
+    def closer(self) -> "_View":
+        """The same boards without what is around them, which is quicker to capture again."""
+        margin = 4
+        left, top = (max(0, int(min(v) / self.px_per_unit) - margin)
+                     for v in ([r.x for r in self.regions], [r.y for r in self.regions]))
+        right, bottom = (min(end, int(max(v) / self.px_per_unit) + 1 + margin)
+                         for v, end in (([r.x + r.size for r in self.regions], self.area["width"]),
+                                        ([r.y + r.size for r in self.regions], self.area["height"])))
+        px, py = round(left * self.px_per_unit), round(top * self.px_per_unit)
+        part = np.s_[py:round(bottom * self.px_per_unit), px:round(right * self.px_per_unit)]
+        return replace(self, img=self.img[part], raw=self.raw[part],
+                       left=self.left + left, top=self.top + top,
+                       regions=[replace(r, x=r.x - px, y=r.y - py) for r in self.regions],
+                       area={"left": self.area["left"] + left, "top": self.area["top"] + top,
+                             "width": right - left, "height": bottom - top})
+
+    def cutout(self, raw: np.ndarray, region: BoardRegion) -> np.ndarray:
+        """The part of a capture of ``area`` that shows one of the boards."""
+        return raw[max(0, int(region.y)):int(region.y + region.size) + 1,
+                   max(0, int(region.x)):int(region.x + region.size) + 1].copy()   # lets go of the rest
+
+
+@dataclass
+class _Watched:
+    """A known board between two scans."""
+    region: BoardRegion
+    found: FoundBoard                   # as it was last reported
+    shown: np.ndarray                   # its picture then
+    moving: np.ndarray | None = None    # its picture in the last look, if that was another one
+    moving_since: float | None = None   # kept over a scan, until it is seen at rest
+    reading: FoundBoard | None = None   # what ``moving`` reads as, if that was worked out
 
 
 def _same_board(old: tuple[float, float, float], new: tuple[float, float, float]) -> bool:
@@ -93,6 +132,20 @@ def _all_found(known: list[list[tuple[float, float, float]]], views: list[_View 
     return True
 
 
+def _found(screen: ScreenGeometry, view: _View, region: BoardRegion, rec: Recognition) -> FoundBoard:
+    x, y, size = view.place(region)
+    return FoundBoard(screen.x + x * view.scale, screen.y + y * view.scale, size * view.scale,
+                      rec.board.fen() if rec.board else None, rec.flipped, rec.turn_known)
+
+
+def _is_unfamiliar_start(rec: Recognition) -> bool:
+    return rec.on_start_squares and not _reads_as_start(rec)
+
+
+def _rgb(raw: np.ndarray) -> np.ndarray:
+    return cv2.cvtColor(raw, cv2.COLOR_BGRA2RGB)
+
+
 class Scanner:
     def __init__(self, min_board_px: int = 96):
         self.min_board_px = min_board_px
@@ -107,6 +160,8 @@ class Scanner:
         self._known_screens: list[ScreenGeometry] = []
         self._full_scan_at = 0.0
         self._search_until = 0.0
+        # The boards of the last scan, per screen, for ``peek``.
+        self._watched: list[tuple[ScreenGeometry, _View, list[_Watched]]] = []
         self.orientation = "auto"
         self.default_turn: bool | None = None   # None: the side at the bottom
 
@@ -115,6 +170,14 @@ class Scanner:
         """The capture area of a whole screen."""
         import mss
         if self._sct is None:
+            if sys.platform == "win32":
+                # This flag can make the mouse pointer flicker with every capture. It is for
+                # Windows without a compositor; since Windows 8 all windows are captured anyway.
+                try:
+                    import mss.windows.gdi
+                    mss.windows.gdi.CAPTUREBLT = 0
+                except ImportError:
+                    pass                  # another version of the library: keep its default
             self._sct = mss.mss()
         # On Windows/X11 the native top-left equals Qt's logical top-left;
         # on macOS both are in points. Match monitors by their top-left corner.
@@ -123,7 +186,7 @@ class Scanner:
                    + abs(m["width"] / max(1, m["height"]) - screen.width / max(1, screen.height)) * 50)
 
     def _capture(self, area: dict) -> np.ndarray:
-        return cv2.cvtColor(np.asarray(self._sct.grab(area)), cv2.COLOR_BGRA2RGB)
+        return np.asarray(self._sct.grab(area))
 
     def close(self) -> None:
         if self._sct is not None:
@@ -141,7 +204,7 @@ class Scanner:
     def _find(self, img: np.ndarray) -> list[BoardRegion]:
         return [r for r in detect_boards(img) if r.size >= self.min_board_px]
 
-    def _read(self, img: np.ndarray, regions: list[BoardRegion]):
+    def _read(self, img: np.ndarray, regions: list[BoardRegion], settled: bool = True):
         for region in regions:
             crop = crop_board(img, region)
             small = cv2.resize(crop, (64, 64), interpolation=cv2.INTER_AREA)
@@ -153,7 +216,8 @@ class Scanner:
             if fresh:
                 rec = recognize(crop, self.bank, region.light, region.dark,
                                 self.orientation, self.default_turn, self._cells)
-                self._cache[key] = rec
+                if settled or not _is_unfamiliar_start(rec):   # else the next scan may learn from it
+                    self._cache[key] = rec
                 while len(self._cache) > 512:
                     self._cache.popitem(last=False)
             yield region, rec, crop, fresh
@@ -165,6 +229,9 @@ class Scanner:
         """
         now = time.monotonic()
         views = None
+        restless = [(w.found, w.moving_since) for _, _, ws in self._watched for w in ws
+                    if w.moving_since is not None]
+        self._watched = []
         if not learn and any(self._known) and screens == self._known_screens \
                 and now >= self._search_until and now - self._full_scan_at < FULL_SCAN_S:
             views = self._look_at_known(screens)
@@ -179,23 +246,75 @@ class Scanner:
         self._known = [view.places() if view else [] for view in views]
 
         boards: list[FoundBoard] = []
+        watched = []
         learned = 0
         for view, screen in zip(views, screens):
-            if view is None:
+            if view is None or not view.regions:
                 continue
+            here: list[FoundBoard] = []
             for region, rec, crop, fresh in self._read(view.img, view.regions):
                 # A starting position we did not read correctly means an unfamiliar
                 # piece set: learn it automatically.
-                if learn or (fresh and rec.on_start_squares and not _reads_as_start(rec)):
+                if learn or (fresh and _is_unfamiliar_start(rec)):
                     if self.learn(crop, region):
                         learned += 1
                         rec = recognize(crop, self.bank, region.light, region.dark,
                                         self.orientation, self.default_turn)
-                x, y, size = view.place(region)
-                boards.append(FoundBoard(
-                    screen.x + x * view.scale, screen.y + y * view.scale, size * view.scale,
-                    rec.board.fen() if rec.board else None, rec.flipped, rec.turn_known))
+                here.append(_found(screen, view, region, rec))
+            boards += here
+            near = view.closer()
+            watched.append((screen, near, [
+                _Watched(r, b, near.cutout(near.raw, r), moving_since=next(
+                    (since for old, since in restless
+                     if _same_board((old.x, old.y, old.size), (b.x, b.y, b.size))), None))
+                for r, b in zip(near.regions, here)]))
+        self._watched = watched
         return boards, learned
+
+    @property
+    def unsettled(self) -> bool:
+        """The last peek saw a move that may not have come to rest yet."""
+        now = time.monotonic()
+        return any(w.moving is not None and w.moving_since is not None and now - w.moving_since < MOVE_S
+                   for _, _, boards in self._watched for w in boards)
+
+    def peek(self, screens: list[ScreenGeometry]) -> list[FoundBoard] | None:
+        """A quick look at the known boards: all of them if one changed, else None.
+
+        A change is only reported when the next peek sees the same picture. While a piece
+        slides or is dragged, it stands on squares it only passes.
+        """
+        if not self._watched or screens != self._known_screens:
+            return None
+        changed = False
+        for screen, view, boards in self._watched:
+            raw = self._capture(view.area)
+            now = time.monotonic()
+            for w in boards:
+                picture = view.cutout(raw, w.region)
+                if w.moving is not None and np.array_equal(picture, w.moving):
+                    reading = w.reading or self._read_again(screen, view, raw, w.region)
+                    w.shown, w.moving, w.moving_since, w.reading = picture, None, None, None
+                    # One that can't be read any more may have gone: that is for the next scan.
+                    if reading.fen:
+                        w.found, changed = reading, True
+                elif np.array_equal(picture, w.shown):
+                    w.moving = w.moving_since = w.reading = None
+                else:
+                    if w.moving_since is None:
+                        w.moving_since = now
+                    w.moving = picture
+                    # Reading it right away saves time if this is where it comes to rest. What
+                    # has been moving for long is not worth the effort before it does.
+                    w.reading = self._read_again(screen, view, raw, w.region) \
+                        if now - w.moving_since < MOVE_S else None
+        return [w.found for _, _, boards in self._watched for w in boards] if changed else None
+
+    def _read_again(self, screen: ScreenGeometry, view: _View, raw: np.ndarray,
+                    region: BoardRegion) -> FoundBoard:
+        # Never learns a piece set: the picture may show a piece on its way.
+        _, rec, _, _ = next(self._read(_rgb(raw), [region], settled=False))
+        return _found(screen, view, region, rec)
 
     def _look(self, screen: ScreenGeometry, known: list[tuple[float, float, float]] = ()) -> _View:
         """Capture a screen, or only the part around its ``known`` boards, and find the boards."""
@@ -208,10 +327,13 @@ class Scanner:
             top = max(top, int(min(y - size / 8 for _, y, size in known)))
             right = min(right, int(max(x + size * 9 / 8 for x, _, size in known)) + 1)
             bottom = min(bottom, int(max(y + size * 9 / 8 for _, y, size in known)) + 1)
-        img = self._capture({"left": mon["left"] + left, "top": mon["top"] + top,
-                             "width": right - left, "height": bottom - top})
+        area = {"left": mon["left"] + left, "top": mon["top"] + top,
+                "width": right - left, "height": bottom - top}
+        raw = self._capture(area)
+        img = _rgb(raw)
         return _View(img, self._find(img), left, top,
-                     px_per_unit=img.shape[1] / (right - left), scale=screen.width / mon["width"])
+                     px_per_unit=img.shape[1] / (right - left), scale=screen.width / mon["width"],
+                     area=area, raw=raw)
 
     def _look_at_known(self, screens: list[ScreenGeometry]) -> list[_View | None] | None:
         """Look only around the boards of the last scan. None if one is not there any more."""

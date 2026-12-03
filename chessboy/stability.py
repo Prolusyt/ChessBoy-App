@@ -70,6 +70,22 @@ def turns_after(old_fen: str, new_fen: str, plies: int = 2, trust_turn: bool = F
     return frozenset(found)
 
 
+def next_fen(fen: str, move: str) -> str | None:
+    """The position as :class:`PositionFilter` will show it once ``move`` (UCI) is played.
+
+    None if the move is not legal. Like every position read from the screen it has no
+    move counters and no en passant square.
+    """
+    board = chess.Board(fen)
+    played = chess.Move.from_uci(move)
+    if not board.is_legal(played):
+        return None
+    board.push(played)
+    board.ep_square = None
+    board.halfmove_clock, board.fullmove_number = 0, 1
+    return board.fen()
+
+
 def follows_by_move(old_fen: str, new_fen: str, plies: int = 2) -> bool:
     """True if ``new_fen``'s placement arises from ``old_fen`` within ``plies`` legal moves."""
     return bool(turns_after(old_fen, new_fen, plies))
