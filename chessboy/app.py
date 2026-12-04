@@ -11,7 +11,7 @@ import time
 from dataclasses import replace
 
 from . import chesscore as chess
-from PySide6.QtCore import QObject, QPoint, QRect, QThread, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, QPoint, QRect, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
@@ -19,10 +19,13 @@ from . import autostart, stockfish_fetch, style_engines
 from .lc0 import find_lc0, lc0_dir
 from .config import Config, data_dir
 from .engine import AHEAD_DEPTH, EvalService, Evaluation
+from .hotkeys import ACTIONS, Hotkeys
 from .learn_panel import LearnPanel
+from .openings import Opening, OpeningTracker
 from .overlay import BarState, OverlayManager
 from .privacy import RedactingFormatter
 from .scanner import FoundBoard, Scanner, ScreenGeometry
+from .settings_window import SettingsWindow
 from .stability import PositionFilter, next_fen
 from .teacher import Explanation, explain, threat_fen
 
@@ -30,6 +33,8 @@ log = logging.getLogger(__name__)
 
 PEEK_PAUSE_MS = 20   # between two quick looks at the known boards (never less than one took)
 SETTLE_S = 0.15      # how long a scan that is due waits for a moving piece
+OUT_OF_BOOK_S = 12   # how long the line above the board still tells that known theory was left
+RESTART_MS = 700     # engine settings apply once the slider has rested this long
 BOARD_GRACE_S = 0.9  # a board missed by a scan or two (e.g. while an arrow is drawn) keeps its bar
 
 # Choices for the strength of the suggested move (Elo; 0 = full strength).
@@ -147,6 +152,7 @@ class App(QObject):
         self.engine: EvalService | None = None
         self.engine_name = "Stockfish (starting…)"
         self._engine_path = ""
+        self._engine_label = ""                  # name of the engine that is running
         self._engine_kind = "stockfish"
         self._engine_gen = 0
         self.evals: dict[str, Evaluation] = {}
@@ -155,7 +161,14 @@ class App(QObject):
         self._seen: dict[int, float] = {}          # id -> when the board was last found
         self._last_eval: dict[int, Evaluation] = {}
         self._next_id = 0
-        self.overlay = OverlayManager(self.cfg.bar_width, self.cfg.show_numbers)
+        self._openings: dict[int, OpeningTracker] = {}
+        self._left_book: dict[int, float] = {}     # id -> when its game left known theory
+        self._revealed: set[str] = set()           # positions whose full move was asked for
+        self.overlay = OverlayManager(self.cfg.bar_width, self.cfg.show_numbers, self.cfg.colors)
+        self.settings: SettingsWindow | None = None
+        self._engine_timer = QTimer(self, singleShot=True, interval=RESTART_MS)
+        self._engine_timer.timeout.connect(self._apply_engine_settings)
+        self._restart_needed = False
         self.panel: LearnPanel | None = None
         self._panel_board: int | None = None
 
@@ -172,7 +185,12 @@ class App(QObject):
         self.scan.boards_found.connect(self._on_boards)
         self.scan.learned.connect(self._on_learned)
 
+        self._hotkey_actions: dict[str, tuple[QAction, str]] = {}
+        self._hotkey_problems: dict[str, str] = {}
+        self._typing = False             # a hotkey is being typed into the settings window
         self._build_tray()
+        self.hotkeys = Hotkeys(self._on_hotkey)
+        self._set_hotkeys(tell=True)
         self._update_screens()
         qapp.screenAdded.connect(lambda _s: self._update_screens())
         qapp.screenRemoved.connect(lambda _s: self._update_screens())
@@ -249,6 +267,8 @@ class App(QObject):
             # A Stockfish start or update that finished after an aggressive engine was
             # picked: that engine replaces the running one once it is ready.
             return
+        if kind == "stockfish" and self.cfg.engine == "lc0" and find_lc0(self.cfg) is not None:
+            return                       # the same, after Leela was picked
         if kind == "style":
             key = next((k for k, e in style_engines.ENGINES.items() if e.name == name), "")
             if self.cfg.engine != key:   # another engine was picked while this one downloaded
@@ -256,9 +276,13 @@ class App(QObject):
             act = self._engine_actions.get(key)
             if act is not None:
                 act.setText(self._style_menu_text(style_engines.ENGINES[key]))
+        self._launch(path, name, kind)
+
+    def _launch(self, path: str, name: str, kind: str) -> None:
+        """Let this engine analyse from now on."""
         if self.engine is not None:
             self.engine.close()
-        self.engine_name = name
+        self.engine_name = self._engine_label = name
         self._engine_path = path
         self._engine_kind = kind
         self._engine_gen += 1
@@ -293,14 +317,39 @@ class App(QObject):
 
     def _set_strength(self, elo: int) -> None:
         self._set_cfg("engine_elo", elo)
-        if self.engine is not None:  # restart the pool so cached moves of the old strength go
-            self._on_engine_ready(self._engine_path, self.engine_name, self._engine_kind)
+        self._restart_engine()           # so that cached moves of the old strength go
+
+    def _restart_engine(self) -> None:
+        """Start the engines anew with the current settings."""
+        self._restart_needed = False
+        if self.engine is not None:
+            self._launch(self._engine_path, self._engine_label, self._engine_kind)
+
+    def _apply_engine_settings(self) -> None:
+        if self._restart_needed:
+            self._restart_engine()
+        elif self.engine is not None:
+            self.engine.set_limits(self.cfg.depth, self.cfg.max_time)
 
     def _set_engine_kind(self, kind: str) -> None:
         if kind == self.cfg.engine:
             return
         self._set_cfg("engine", kind)
         self._start_engine()
+
+    def _next_engine(self) -> None:
+        """Switch to the next engine that is installed."""
+        ready = ["stockfish"] + (["lc0"] if find_lc0(self.cfg) is not None else []) + \
+            [key for key, e in style_engines.ENGINES.items() if style_engines.installed(e) is not None]
+        if len(ready) == 1 and self.cfg.engine in ready:
+            self._notify("Only Stockfish is installed. Pick another engine in the tray menu to add it.")
+            return
+        here = ready.index(self.cfg.engine) if self.cfg.engine in ready else -1
+        kind = ready[(here + 1) % len(ready)]
+        self._engine_actions[kind].setChecked(True)
+        self._notify("Engine: " + {"stockfish": "Stockfish", "lc0": "Leela Chess Zero"}.get(
+            kind, style_engines.ENGINES[kind].name if kind in style_engines.ENGINES else kind))
+        self._set_engine_kind(kind)
 
     @Slot(str)
     def _on_engine_failed(self, message: str) -> None:
@@ -385,6 +434,7 @@ class App(QObject):
         bid, b = learn
         if self.panel is None:
             self.panel = LearnPanel()
+            self.panel.set_colors(self.overlay.colors)
             self.panel.close_requested.connect(lambda: self.learn_action.setChecked(False))
         if bid != self._panel_board:   # a different board: forget where the panel was dragged
             self._panel_board = bid
@@ -402,7 +452,15 @@ class App(QObject):
             move = chess.Move.from_uci(ev_now.second_move)
             if board.is_legal(move):
                 second_san = board.san(move)
-        self.panel.set_content(b.fen, b.flipped, ex, self._is_mine(b), eval_text, second_san)
+        hint = None
+        if self.cfg.hint_steps and not self._is_mine(b):
+            if ex is not None:
+                ex = replace(ex, line=ex.line[:1])     # what comes next is your best move
+        elif self.cfg.hint_steps and b.fen not in self._revealed:
+            key = self._working_hotkey("hint")
+            hint = f"{key} shows the move." if key else "“Next hint” in the tray menu shows the move."
+        self.panel.set_content(b.fen, b.flipped, ex, self._is_mine(b), eval_text, second_san,
+                               self._opening(bid), hint)
         self.panel.move(self._panel_spot(bid, b) + self.panel.drag_offset)
         if not self.panel.isVisible():
             self.panel.show()
@@ -433,6 +491,84 @@ class App(QObject):
         self._set_cfg("learn_mode", on)
         self._push_wanted()
         self._refresh_overlays()
+
+    # -- hints, openings and hotkeys -------------------------------------------
+    def _opening(self, bid: int) -> Opening | None:
+        tracker = self._openings.get(bid)
+        return tracker.current if tracker is not None else None
+
+    def _follow_openings(self, now: float) -> None:
+        for bid, b in self.boards.items():
+            if not b.fen:
+                continue
+            opening = self._openings.setdefault(bid, OpeningTracker()).update(b.fen, self.filters[bid].game)
+            if opening is None or opening.in_book:
+                self._left_book.pop(bid, None)
+            else:
+                self._left_book.setdefault(bid, now)
+        for bid in [bid for bid in self._openings if bid not in self.boards]:
+            del self._openings[bid]
+            self._left_book.pop(bid, None)
+
+    def _caption(self, bid: int) -> str:
+        """The line above the board: its opening, until the game has left it for a while."""
+        opening = self._opening(bid)
+        if not self.cfg.show_opening or self.cfg.learn_mode or opening is None:
+            return ""
+        if opening.in_book:
+            return opening.name
+        if time.monotonic() - self._left_book.get(bid, 0.0) >= OUT_OF_BOOK_S:
+            return ""
+        return f"{opening.name} · {opening.status()}"
+
+    def _next_hint(self) -> None:
+        """Show the full move where only the piece to move is marked, or hide it again."""
+        if not self.cfg.hint_steps:
+            self._notify("Hints in steps are off. Turn them on in the tray menu first.")
+            return
+        shown = {b.fen for b in self.boards.values() if b.fen}
+        self._revealed = set() if shown <= self._revealed else shown
+        self._refresh_overlays()
+
+    def _set_hint_steps(self, on: bool) -> None:
+        self._set_cfg("hint_steps", on)
+        self._revealed.clear()
+        self.hint_action.setEnabled(on)
+        self._refresh_overlays()
+
+    def _set_show_opening(self, on: bool) -> None:
+        self._set_cfg("show_opening", on)
+        self._refresh_overlays()
+
+    def _on_hotkey(self, action: str) -> None:
+        {"arrows": self.best_action.toggle, "hint": self._next_hint, "engine": self._next_engine,
+         "learn": self.learn_action.toggle, "bars": self.enabled_action.toggle}[action]()
+
+    def _working_hotkey(self, action: str) -> str:
+        """The hotkey for ``action``, or "" if there is none that works."""
+        if not Hotkeys.available or action in self._hotkey_problems:
+            return ""
+        return self.cfg.hotkeys.get(action, "")
+
+    def _set_hotkeys(self, tell: bool = False) -> None:
+        problems = self._hotkey_problems = self.hotkeys.set(self.cfg.hotkeys)
+        if self._typing:
+            self.hotkeys.clear()         # only tried out: the next one may be typed right away
+        for action, (item, text) in self._hotkey_actions.items():
+            key = self._working_hotkey(action)
+            item.setText(f"{text}\t{key}" if key else text)
+        if self.settings is not None:
+            self.settings.show_hotkey_problems(problems)
+        if problems and tell:
+            self._notify("Some hotkeys don't work; change them in the settings:\n" + "\n".join(
+                f"{self.cfg.hotkeys[a]} ({ACTIONS[a]}) {why}." for a, why in problems.items()))
+
+    def _typing_hotkey(self, on: bool) -> None:
+        self._typing = on
+        if on:
+            self.hotkeys.clear()
+        else:
+            self._set_hotkeys()
 
     # -- boards --------------------------------------------------------------
     @Slot(list)
@@ -475,8 +611,10 @@ class App(QObject):
         changed = sorted((k, b.fen) for k, b in new.items()) != \
             sorted((k, b.fen) for k, b in self.boards.items())
         self.boards = new
+        self._follow_openings(now)
         if changed:
             self._push_wanted()
+            self._revealed &= {b.fen for b in new.values()}
             live = set(self._wanted_fens())
             self.evals = {f: e for f, e in self.evals.items() if f in live}
             self._update_status()
@@ -486,6 +624,8 @@ class App(QObject):
         states = {}
         learn = self._learn_board()
         ex = None
+        readable = [bid for bid, b in self.boards.items() if b.fen]
+        biggest = max(readable, key=lambda bid: self.boards[bid].size, default=None)
         for bid, b in self.boards.items():
             ev = self.evals.get(b.fen) if b.fen else None
             # Only a result for exactly this position may draw an arrow: the previous
@@ -519,15 +659,24 @@ class App(QObject):
             second = None
             if best and self.cfg.show_second_move and ev is not None and ev.best_move == best:
                 second = ev.second_move
+            hint = None
+            if not self.cfg.show_best_move:      # learn mode then only explains, in its panel
+                best = second = threat = None
+                rings = ()
+            elif best and self.cfg.hint_steps and b.fen not in self._revealed:
+                hint = chess.parse_square(best[:2])
+                best = second = None
+                rings = tuple((sq, mine) for sq, mine in rings if mine)   # the others may be its target
             states[bid] = BarState(b.x, b.y, b.size, b.flipped, b.fen, b.turn_known, ev,
                                    best_move=best, second_move=second, threat_move=threat,
-                                   rings=rings)
-        self.overlay.update(states, self._screen_left)
+                                   rings=rings, hint=hint,
+                                   caption=self._caption(bid) if bid == biggest else "")
+        self.overlay.update(states, self._screen_corner)
         self._update_panel(learn, ex)
 
-    def _screen_left(self, state: BarState) -> float:
+    def _screen_corner(self, state: BarState) -> tuple[float, float]:
         screen = self.qapp.screenAt(QPoint(int(state.x + state.size / 2), int(state.y + state.size / 2)))
-        return screen.geometry().x() if screen else 0
+        return (screen.geometry().x(), screen.geometry().y()) if screen else (0, 0)
 
     def _update_screens(self) -> None:
         self.scan.screens = [ScreenGeometry(g.x(), g.y(), g.width(), g.height())
@@ -547,15 +696,27 @@ class App(QObject):
         self.enabled_action.toggled.connect(self._set_enabled)
         menu.addAction(self.enabled_action)
 
-        best_action = QAction("Show best move as an arrow", menu, checkable=True)
-        best_action.setChecked(self.cfg.show_best_move)
-        best_action.toggled.connect(self._set_show_best_move)
-        menu.addAction(best_action)
+        self.best_action = QAction("Show best move as an arrow", menu, checkable=True)
+        self.best_action.setChecked(self.cfg.show_best_move)
+        self.best_action.toggled.connect(self._set_show_best_move)
+        menu.addAction(self.best_action)
 
-        second_action = QAction("Also show the second-best move (red)", menu, checkable=True)
+        second_action = QAction("Also show the second-best move", menu, checkable=True)
         second_action.setChecked(self.cfg.show_second_move)
         second_action.toggled.connect(self._set_show_second_move)
         menu.addAction(second_action)
+
+        steps_action = QAction("Hints in steps: first the piece, then the move", menu, checkable=True)
+        steps_action.setChecked(self.cfg.hint_steps)
+        steps_action.toggled.connect(self._set_hint_steps)
+        menu.addAction(steps_action)
+        self.hint_action = menu.addAction("Next hint", self._next_hint)
+        self.hint_action.setEnabled(self.cfg.hint_steps)
+
+        opening_action = QAction("Show the opening's name above the board", menu, checkable=True)
+        opening_action.setChecked(self.cfg.show_opening)
+        opening_action.toggled.connect(self._set_show_opening)
+        menu.addAction(opening_action)
 
         self.learn_action = QAction("Learn mode: explain moves and threats", menu, checkable=True)
         self.learn_action.setChecked(self.cfg.learn_mode)
@@ -599,6 +760,8 @@ class App(QObject):
             group_e.addAction(act)
             engine_menu.addAction(act)
             self._engine_actions[style.key] = act
+        engine_menu.addSeparator()
+        next_action = engine_menu.addAction("Switch to the next installed engine", self._next_engine)
 
         strength_menu = menu.addMenu("Best-move strength")
         levels = list(STRENGTH_LEVELS)
@@ -641,6 +804,7 @@ class App(QObject):
         autostart_action.toggled.connect(self._set_autostart)
         menu.addAction(autostart_action)
         menu.addAction("Update Stockfish to the newest release", lambda: self._start_engine(update=True))
+        menu.addAction("Settings…", self._show_settings)
         menu.addAction("Open settings file", self._open_settings)
         menu.addSeparator()
         menu.addAction("Quit", self.quit)
@@ -648,6 +812,9 @@ class App(QObject):
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
         self._menu = menu
+        self._hotkey_actions = {name: (item, item.text()) for name, item in (
+            ("arrows", self.best_action), ("hint", self.hint_action), ("engine", next_action),
+            ("learn", self.learn_action), ("bars", self.enabled_action))}
         self._update_status()
 
     @staticmethod
@@ -684,8 +851,7 @@ class App(QObject):
 
     def _set_show_second_move(self, on: bool) -> None:
         self._set_cfg("show_second_move", on)
-        if self.engine is not None:   # searching two lines is a different search: restart
-            self._on_engine_ready(self._engine_path, self.engine_name, self._engine_kind)
+        self._restart_engine()        # searching two lines is a different search
 
     def _set_think_ahead(self, on: bool) -> None:
         self._set_cfg("think_ahead", on)
@@ -721,6 +887,29 @@ class App(QObject):
         self.scan.forget_requested = True
         self._notify("Learned piece sets removed.")
 
+    def _show_settings(self) -> None:
+        if self.settings is None:
+            self.settings = SettingsWindow(self.cfg, self._on_setting, self._typing_hotkey)
+            self._set_hotkeys()
+        self.settings.show()
+        self.settings.raise_()
+        self.settings.activateWindow()
+
+    def _on_setting(self, key: str, value) -> None:
+        """A change in the settings window."""
+        self._set_cfg(key, value)
+        if key in ("colors", "bar_width", "show_numbers"):
+            self.overlay.set_style(self.cfg.bar_width, self.cfg.show_numbers, self.cfg.colors)
+            if self.panel is not None:
+                self.panel.set_colors(self.overlay.colors)
+            self._refresh_overlays()
+        elif key == "hotkeys":
+            self._set_hotkeys()
+        elif key in ("max_time", "depth", "engines", "engine_threads", "hash_mb"):
+            if key not in ("max_time", "depth") and self._engine_kind != "lc0":
+                self._restart_needed = True
+            self._engine_timer.start()
+
     def _open_settings(self) -> None:
         path = Config.path()
         if sys.platform == "win32":
@@ -740,6 +929,9 @@ class App(QObject):
         self.overlay.close()
         if self.panel is not None:
             self.panel.close()
+        if self.settings is not None:
+            self.settings.close()
+        self.hotkeys.close()
         if self.engine is not None:
             self.engine.close()
         self.qapp.quit()

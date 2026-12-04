@@ -31,6 +31,12 @@ screen; it never touches the website or app.
   [Aggressive engines](#aggressive-engines).
 - **Adjustable strength:** suggestions at full strength or like a 1320–2800
   Elo player.
+- **Hints in steps:** first only the piece to move, then the whole move when you
+  ask for it.
+- **Names the opening** ("Italian Game: Giuoco Piano") and tells you when, and
+  by which move, the game leaves known theory.
+- **Hotkeys** that work while you are in the browser, and a **settings window**
+  for engine effort, colours and the bar.
 - **Reads any 2D board style.** Point it at a starting position once and it
   learns a site's piece set for near-perfect reading.
 
@@ -45,9 +51,11 @@ and gets accounts closed. Please don't.
 
 ### Windows
 
-**Option A, ready-made program:** download `ChessBoy-windows` from the latest
-run under **Actions** in this repository, unzip it and start `ChessBoy.exe`.
-No Python needed.
+**Option A, ready-made program:** download
+[`ChessBoy-windows.zip`](https://github.com/Prolusyt/ChessBoy-App/releases/latest/download/ChessBoy-windows.zip)
+from the [Releases](https://github.com/Prolusyt/ChessBoy-App/releases) page, unzip
+it and start `ChessBoy.exe`. No Python needed. The program is not signed, so
+Windows may warn you on the first start: *More info → Run anyway*.
 
 **Option B, from source:**
 
@@ -78,8 +86,11 @@ Left-click the tray icon to turn ChessBoy on or off. Right-click it for the menu
 | Menu item | What it does |
 | --- | --- |
 | Show evaluation bars | On/off switch (same as left-clicking the icon). |
-| Show best move as an arrow | The engine's best move as a blue arrow. |
-| Also show the second-best move (red) | The engine's second choice as a red arrow. |
+| Show best move as an arrow | The engine's best move as a blue arrow. Off also hides learn mode's arrows and rings; its panel stays. |
+| Also show the second-best move | The engine's second choice as a red arrow. |
+| Hints in steps | First only a ring around the piece to move. |
+| Next hint | With *Hints in steps*: shows the whole move, or hides it again. |
+| Show the opening's name above the board | The opening of the game on the biggest board. In learn mode it is in the panel instead. |
 | Think ahead | While nothing else is to do, the engine works out the likeliest next positions, so their best move is there at once. Turn it off to save processor time. |
 | Learn mode: explain moves and threats | See [Learn mode](#learn-mode). |
 | Best move for | Only your moves (the side at the bottom, default), or whoever is to move. |
@@ -90,7 +101,8 @@ Left-click the tray icon to turn ChessBoy on or off. Right-click it for the menu
 | Board orientation | Detected automatically; force it if a site confuses it. |
 | Start when I log in | Start ChessBoy with your computer. |
 | Update Stockfish to the newest release | Downloads a newer Stockfish if one is out. |
-| Open settings file | Opens `config.json` (see [Settings](#settings)). |
+| Settings… | Time, depth, threads, memory, colours, the bar and the hotkeys (see [Settings](#settings)). |
+| Open settings file | Opens `config.json`, which has a few more. |
 
 **Reading the bar.** White fills from White's side, like on lichess. The
 number at the leading side's end is the advantage in pawns (`M3` = mate in 3).
@@ -102,6 +114,22 @@ follows the game: every move it sees tells it who moved. Before the first
 move, it uses the site's last-move highlight, and if there is none, it assumes
 the side at the bottom is to move.
 
+**Castling and en passant** can't be seen on a screenshot either. Castling stays
+ruled out once a king or rook was seen to move, and en passant is suggested when
+ChessBoy saw the pawn go two squares just before.
+
+### Hotkeys
+
+On Windows these work in every program. Change or remove them under *Settings…*.
+
+| Hotkey | What it does |
+| --- | --- |
+| `Alt+Shift+A` | Show or hide the arrows |
+| `Alt+Shift+H` | Next hint (with *Hints in steps*) |
+| `Alt+Shift+E` | Switch to the next engine that is installed |
+| `Alt+Shift+L` | Learn mode on or off |
+| `Alt+Shift+B` | ChessBoy on or off |
+
 ### Learn mode
 
 Learn mode works on the biggest board on screen.
@@ -111,7 +139,7 @@ Learn mode works on the biggest board on screen.
   again). On the opponent's turn the orange arrow shows the move they will
   most likely play. Rings mark pieces that can be won: red around yours, green
   around theirs.
-- **In the panel beside the board:** the best move and the reasons it works
+- **In the panel beside the board:** the opening, the best move and the reasons it works
   (wins a piece for free, forks, attacks an undefended piece, stops a threat,
   develops a piece, …), the opponent's threat, and a small board where ◀ ▶
   step through the engine's line. Drag the panel wherever you like; ✕ turns
@@ -162,7 +190,9 @@ so and uses Stockfish instead.
 
 ### Settings
 
-`config.json` (tray menu → *Open settings file*):
+Most of these are in the settings window (tray menu → *Settings…*) and apply at
+once. All of them are in `config.json` (tray menu → *Open settings file*), which is
+read when ChessBoy starts:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -176,6 +206,10 @@ so and uses Stockfish instead.
 | `lc0_backend` | `""` | Force an Lc0 backend such as `cuda-fp16`; empty lets Lc0 choose. |
 | `engine_elo` | 0 | Strength of the suggested moves in Elo (about 1320–3190); 0 = full strength. |
 | `show_best_move` / `show_second_move` | true / true | Blue and red arrows. |
+| `hint_steps` | false | First mark only the piece to move, then show the move. |
+| `show_opening` | true | Write the opening's name above the board. |
+| `colors` | | Colours of the arrows and rings as `#aarrggbb` (`aa` is how opaque they are). |
+| `hotkeys` | | See [Hotkeys](#hotkeys); `""` turns one off. |
 | `think_ahead` | true | Work out the likeliest next positions in idle time. |
 | `best_move_for` | `"bottom"` | `bottom` (your side) or `to_move`. |
 | `learn_mode` | false | Learn mode on or off. |
@@ -240,6 +274,8 @@ and the best move, and writes `found.png` with the boards marked.
    threat is the engine's best move with the opponent to move. The reasons
    come from chess rules applied to the move: material won, forks, discovered
    attacks, pieces saved or defended, threats stopped, castling, development.
+8. **Openings** (`chessboy/openings.py`). Each position is looked up in a list of
+   about 8000 positions that 3865 named openings go through.
 
 The chess rules (moves, FEN, notation, check and mate) are implemented in
 `chessboy/chesscore.py` and checked against the standard perft move counts.
@@ -251,8 +287,12 @@ pip install -r requirements-dev.txt
 pytest                                   # tests (set STOCKFISH=/path/to/stockfish for the engine tests)
 python tools/evaluate.py --holdout       # reading accuracy on piece sets left out of the templates
 python tools/build_templates.py          # rebuild chessboy/templates.npz from assets/pieces
+python tools/build_openings.py           # rebuild chessboy/openings.tsv.gz from the lichess opening list
 build-windows.bat                        # Windows program via PyInstaller (output in dist/)
 ```
+
+To publish a version, push a tag such as `v1.0.0`: GitHub Actions runs the tests,
+builds the Windows program and puts it on the Releases page.
 
 ## License
 
@@ -278,6 +318,9 @@ under the **[PolyForm Noncommercial License 1.0.0](LICENSE.md)**.
 - The piece artwork in `assets/pieces` and the recognition templates built from
   it keep their own licenses, credited in
   [assets/pieces/LICENSES.md](assets/pieces/LICENSES.md).
+- The opening names come from
+  [lichess-org/chess-openings](https://github.com/lichess-org/chess-openings)
+  (public domain, CC0).
 - ChessBoy uses [PySide6](https://doc.qt.io/qtforpython/) (Qt for Python,
   LGPL-3.0), [OpenCV](https://opencv.org) (Apache 2.0),
   [NumPy](https://numpy.org) (BSD) and

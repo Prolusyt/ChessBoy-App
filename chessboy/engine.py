@@ -152,6 +152,18 @@ class EvalService:
             self._stop_useless()
             self._cv.notify_all()
 
+    def set_limits(self, depth: int, max_time: float) -> None:
+        """Search this deep and long from now on, also the positions on screen."""
+        with self._cv:
+            if depth > self.depth or max_time > self.max_time:
+                for fen, ev in self._cache.items():
+                    if ev.final and ev.depth:              # there is more to find out now
+                        self._cache[fen] = replace(ev, final=False)
+            self.depth, self.max_time = depth, max_time
+            for engine in self._running.values():
+                engine.stop_search()                       # it goes on with the new limits
+            self._cv.notify_all()
+
     def _stop_useless(self) -> None:
         for fen, engine in self._running.items():
             if not self._has_use(fen):
@@ -269,8 +281,8 @@ class EvalService:
             return
         lc0 = self.kind == "lc0"
         # Lc0's depth is an average over its search tree and grows slowly: limit by time.
-        limit = uci.Limit(time=self.max_time) if lc0 else \
-            uci.Limit(depth=self.depth, time=self.max_time)
+        depth_limit, time_limit = self.depth, self.max_time
+        limit = uci.Limit(time=time_limit) if lc0 else uci.Limit(depth=depth_limit, time=time_limit)
         min_depth = 1 if lc0 else 8
         with self._cv:
             earlier = self._cache.get(fen)
@@ -338,5 +350,9 @@ class EvalService:
                     second = ranked[1][0].uci()
         if last is not None:
             best = final_move if self.elo else last.best_move
-            self._store(fen, replace(last, final=True, best_move=best,
-                                    second_move=second if second and second != best else None))
+            result = replace(last, best_move=best, second_move=second if second and second != best else None)
+            if earlier is not None and not lc0 and earlier.depth > last.depth and (earlier.best_move or not best):
+                result = earlier         # the limits were lowered: what it knew before is better
+            # Limits raised too late for this search: it is not the last word on the position.
+            raised = self.max_time > time_limit or (not lc0 and self.depth > depth_limit)
+            self._store(fen, replace(result, final=not raised))

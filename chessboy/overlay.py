@@ -18,6 +18,7 @@ from PySide6.QtGui import (QColor, QFont, QFontMetrics, QPainter, QPainterPath, 
                            QRegion)
 from PySide6.QtWidgets import QWidget
 
+from .config import DEFAULT_COLORS
 from .engine import Evaluation
 
 WHITE = QColor(240, 240, 240)
@@ -25,11 +26,15 @@ BLACK = QColor(64, 61, 57)
 UNKNOWN = QColor(150, 150, 150)
 FRAME = QColor(0, 0, 0, 140)
 MIDLINE = QColor(230, 90, 60)
-ARROW = QColor(0, 48, 136, 200)   # lichess's engine-arrow blue
-SECOND = QColor(170, 25, 25, 170)  # the engine's second-best move
-THREAT = QColor(230, 120, 0, 175)  # learn mode: what the opponent threatens / will play
-RING_MINE = QColor(205, 35, 35, 215)     # learn mode: your piece can be won
-RING_THEIRS = QColor(21, 120, 27, 215)   # learn mode: you can win this piece
+
+
+def palette(colors: dict[str, str]) -> dict[str, QColor]:
+    """The colours of the arrows and rings; one that can't be understood is the original one."""
+    out = {}
+    for name, original in DEFAULT_COLORS.items():
+        color = QColor(colors.get(name, original))
+        out[name] = color if color.isValid() else QColor(original)
+    return out
 
 
 @dataclass
@@ -45,9 +50,12 @@ class BarState:
     second_move: str | None = None   # a red arrow: the second-best move
     threat_move: str | None = None   # learn mode: an orange arrow (the opponent's threat or move)
     rings: tuple[tuple[int, bool], ...] = ()   # learn mode: (square, is it your piece)
+    hint: int | None = None        # square of the piece to move, when only that is to be shown
+    caption: str = ""              # written above the board (the opening)
 
     def has_marks(self) -> bool:
-        return bool(self.best_move or self.second_move or self.threat_move or self.rings)
+        return bool(self.best_move or self.second_move or self.threat_move or self.rings
+                    or self.hint is not None)
 
 
 def exclude_from_capture(widget: QWidget) -> None:
@@ -191,11 +199,11 @@ def arrow_polygon(state: BarState, uci: str, width: float = 1.0) -> QPolygonF | 
                       off(neck, -head_w), off(neck, -shaft), off(a, -shaft)])
 
 
-def ring_path(state: BarState, square: int) -> QPainterPath:
+def ring_path(state: BarState, square: int, width: float = 0.07) -> QPainterPath:
     """A circle around a square, like the ones drawn on lichess."""
     cell = state.size / 8
     c = square_center(state, square)
-    outer, inner = cell * 0.47, cell * 0.40
+    outer, inner = cell * 0.47, cell * (0.47 - width)
     path = QPainterPath()
     path.setFillRule(Qt.OddEvenFill)
     path.addEllipse(c, outer, outer)
@@ -206,8 +214,9 @@ def ring_path(state: BarState, square: int) -> QPainterPath:
 class MarksWindow(QWidget):
     """Draws the best-move arrow and, in learn mode, threat arrows and rings over a board."""
 
-    def __init__(self):
+    def __init__(self, colors: dict[str, QColor]):
         super().__init__(None)
+        self.colors = colors
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
                             | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus
                             | Qt.NoDropShadowWindowHint | Qt.X11BypassWindowManagerHint)
@@ -224,22 +233,25 @@ class MarksWindow(QWidget):
     def set_marks(self, state: BarState) -> bool:
         """Place the marks for ``state``; False if there is nothing to draw."""
         key = (state.x, state.y, state.size, state.flipped, state.best_move,
-               state.threat_move, state.rings, state.second_move)
+               state.threat_move, state.rings, state.second_move, state.hint,
+               tuple(c.rgba() for c in self.colors.values()))
         if key == self._key:
             return bool(self.shapes)
         self._key = key
         shapes: list[tuple[QPainterPath, QColor]] = []
         for square, mine in state.rings:
-            shapes.append((ring_path(state, square), RING_MINE if mine else RING_THEIRS))
+            shapes.append((ring_path(state, square), self.colors["ring_mine" if mine else "ring_theirs"]))
+        if state.hint is not None:
+            shapes.append((ring_path(state, state.hint, 0.12), self.colors["best"]))
         # Drawn back to front: the best move ends up on top.
-        for uci, color, width in ((state.threat_move, THREAT, 0.8), (state.second_move, SECOND, 0.8),
-                                  (state.best_move, ARROW, 1.0)):
+        for uci, color, width in ((state.threat_move, "threat", 0.8), (state.second_move, "second", 0.8),
+                                  (state.best_move, "best", 1.0)):
             poly = arrow_polygon(state, uci, width) if uci else None
             if poly is not None:
                 path = QPainterPath()
                 path.addPolygon(poly)
                 path.closeSubpath()
-                shapes.append((path, color))
+                shapes.append((path, self.colors[color]))
         if not shapes:
             self.shapes = []
             return False
@@ -269,27 +281,87 @@ class MarksWindow(QWidget):
         p.end()
 
 
-class OverlayManager:
-    """Creates, moves and removes bar and mark windows to match the boards on screen."""
+class CaptionWindow(QWidget):
+    """A line of text just above a board (below it when the screen ends there).
 
-    def __init__(self, bar_width: int = 0, show_numbers: bool = True):
+    In the middle: sites put the player's name on the left and the clock on the right.
+    """
+
+    def __init__(self):
+        super().__init__(None)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+                            | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus
+                            | Qt.NoDropShadowWindowHint | Qt.X11BypassWindowManagerHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.text = ""
+
+    def showEvent(self, event):  # noqa: N802 - Qt naming
+        super().showEvent(event)
+        exclude_from_capture(self)
+
+    def set_state(self, state: BarState, screen_top: float) -> None:
+        font = QFont()
+        font.setPixelSize(max(11, min(15, round(state.size / 40))))
+        self.setFont(font)
+        metrics = QFontMetrics(font)
+        height = metrics.height() + 4
+        self.text = metrics.elidedText(state.caption, Qt.ElideRight, int(state.size) - 12)
+        y = state.y - height - 2
+        if y < screen_top:
+            y = state.y + state.size + 2
+        width = metrics.horizontalAdvance(self.text) + 12
+        geo = QRect(round(state.x + (state.size - width) / 2), round(y), width, height)
+        if geo != self.geometry():
+            self.setGeometry(geo)
+        self.update()
+
+    def paintEvent(self, event):  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(38, 36, 33, 225))
+        p.drawRoundedRect(self.rect(), 4, 4)
+        p.setPen(QColor(230, 230, 230))
+        p.drawText(self.rect(), Qt.AlignCenter, self.text)
+        p.end()
+
+
+class OverlayManager:
+    """Creates, moves and removes the windows to match the boards on screen."""
+
+    def __init__(self, bar_width: int = 0, show_numbers: bool = True, colors: dict[str, str] | None = None):
         self.bar_width = bar_width
         self.show_numbers = show_numbers
+        self.colors = palette(colors or {})
+        self.captions: dict[tuple, CaptionWindow] = {}
         self.windows: dict[tuple, BarWindow] = {}
         self.marks: dict[tuple, MarksWindow] = {}
         self.visible = True
 
-    def update(self, states: dict[tuple, BarState], screen_left_of) -> None:
+    def set_style(self, bar_width: int, show_numbers: bool, colors: dict[str, str]) -> None:
+        """Take over changed settings; the next update shows them."""
+        self.bar_width, self.show_numbers = bar_width, show_numbers
+        self.colors.update(palette(colors))      # shared with the windows
+        for win in self.windows.values():
+            win.bar_width, win.show_numbers = bar_width, show_numbers
+
+    def update(self, states: dict[tuple, BarState], screen_corner_of) -> None:
+        """``screen_corner_of(state)``: the (left, top) of the screen a board is on."""
         for key in list(self.windows):
             if key not in states:
                 self.windows.pop(key).close()
         for key in list(self.marks):
             if key not in states or not states[key].has_marks():
                 self.marks.pop(key).close()
+        for key in list(self.captions):
+            if key not in states or not states[key].caption:
+                self.captions.pop(key).close()
         for key, state in states.items():
             win = self.windows.get(key)
             if win is None:
-                win = BarWindow(self.bar_width, self.show_numbers, screen_left_of(state))
+                win = BarWindow(self.bar_width, self.show_numbers, screen_corner_of(state)[0])
                 self.windows[key] = win
             win.set_state(state)
             if self.visible and not win.isVisible():
@@ -297,11 +369,18 @@ class OverlayManager:
             if state.has_marks():
                 marks = self.marks.get(key)
                 if marks is None:
-                    marks = self.marks[key] = MarksWindow()
+                    marks = self.marks[key] = MarksWindow(self.colors)
                 if not marks.set_marks(state):
                     self.marks.pop(key).close()
                 elif self.visible and not marks.isVisible():
                     marks.show()
+            if state.caption:
+                caption = self.captions.get(key)
+                if caption is None:
+                    caption = self.captions[key] = CaptionWindow()
+                caption.set_state(state, screen_corner_of(state)[1])
+                if self.visible and not caption.isVisible():
+                    caption.show()
 
     def bar_rect(self, key) -> QRect | None:
         win = self.windows.get(key)
@@ -310,7 +389,7 @@ class OverlayManager:
     def set_visible(self, on: bool) -> None:
         self.visible = on
         if not on:
-            self.update({}, lambda s: 0)
+            self.close()
 
     def close(self) -> None:
-        self.update({}, lambda s: 0)
+        self.update({}, lambda s: (0, 0))

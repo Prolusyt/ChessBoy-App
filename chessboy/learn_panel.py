@@ -12,13 +12,13 @@ from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPolygonF
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QLayout, QPushButton, QVBoxLayout, QWidget
 
-from .overlay import exclude_from_capture
-from .teacher import Explanation
+from .openings import Opening
+from .overlay import exclude_from_capture, palette
+from .teacher import NAME, Explanation
 
 PANEL_WIDTH = 290
 LIGHT = QColor(240, 217, 181)
 DARK = QColor(181, 136, 99)
-NEXT_MOVE = QColor(0, 48, 136, 190)
 GLYPHS = {"K": "♔", "Q": "♕", "R": "♖", "B": "♗", "N": "♘", "P": "♙",
           "k": "♚", "q": "♛", "r": "♜", "b": "♝", "n": "♞", "p": "♟"}
 
@@ -38,6 +38,7 @@ class MiniBoard(QWidget):
         self.flipped = False
         self.next_move: chess.Move | None = None
         self.last_move: chess.Move | None = None
+        self.arrow_color = palette({})["best"]
         self._renderers: dict[str, object] = {}
         self.setMinimumSize(200, 200)
 
@@ -99,7 +100,7 @@ class MiniBoard(QWidget):
             a = self._rect(self.next_move.from_square, side, cell).center()
             b = self._rect(self.next_move.to_square, side, cell).center()
             p.setPen(Qt.NoPen)
-            p.setBrush(NEXT_MOVE)
+            p.setBrush(self.arrow_color)
             p.drawPath(_arrow(a, b, cell))
         p.end()
 
@@ -180,12 +181,15 @@ class LearnPanel(QWidget):
         head.addWidget(close)
         lay.addLayout(head)
 
+        self.opening = QLabel()
+        self.opening.setWordWrap(True)
+        self.opening.setTextFormat(Qt.RichText)
+        lay.addWidget(self.opening)
         self.move_label = QLabel()
         self.move_label.setObjectName("move")
         self.move_label.setWordWrap(True)
         lay.addWidget(self.move_label)
         self.second = QLabel()
-        self.second.setStyleSheet("color: #e57373;")
         lay.addWidget(self.second)
         self.reasons = QLabel()
         self.reasons.setWordWrap(True)
@@ -193,7 +197,6 @@ class LearnPanel(QWidget):
         lay.addWidget(self.reasons)
         self.threat = QLabel()
         self.threat.setWordWrap(True)
-        self.threat.setStyleSheet("color: #ffb74d;")
         lay.addWidget(self.threat)
 
         self.mini = MiniBoard()
@@ -217,15 +220,32 @@ class LearnPanel(QWidget):
         self.line_label.setWordWrap(True)
         self.line_label.setTextFormat(Qt.RichText)
         lay.addWidget(self.line_label)
-        legend = QLabel("Blue arrow: best move · red: second best · orange: the opponent's "
-                        "threat or move · rings: pieces that can be won (red yours, green theirs)")
-        legend.setWordWrap(True)
-        legend.setStyleSheet("color: #8a8a8a; font-size: 10px;")
-        lay.addWidget(legend)
+        self.legend = QLabel()
+        self.legend.setWordWrap(True)
+        self.legend.setTextFormat(Qt.RichText)
+        self.legend.setStyleSheet("color: #8a8a8a; font-size: 10px;")
+        lay.addWidget(self.legend)
         text_width = PANEL_WIDTH - 24
-        for label in (self.move_label, self.second, self.reasons, self.threat, self.line_label,
-                      legend):
+        for label in (self.opening, self.move_label, self.second, self.reasons, self.threat, self.line_label,
+                      self.legend):
             label.setFixedWidth(text_width)   # wrapped text needs a known width to size itself
+        self.set_colors(palette({}))
+
+    def set_colors(self, colors: dict[str, QColor]) -> None:
+        """Text and legend in the colours of the arrows, light enough for the dark panel."""
+        def readable(name: str) -> str:
+            h, s, _l, _a = colors[name].getHslF()
+            return QColor.fromHslF(max(h, 0.0), min(s, 0.75), max(_l, 0.66)).name()
+
+        self.second.setStyleSheet(f"color: {readable('second')};")
+        self.threat.setStyleSheet(f"color: {readable('threat')};")
+        self.legend.setText("".join(f'<span style="color: {readable(name)};">{mark}</span> {text}  ' for
+                                    name, mark, text in (
+            ("best", "➜", "best move"), ("second", "➜", "second best"),
+            ("threat", "➜", "the opponent's threat or move"),
+            ("ring_mine", "◯", "your piece can be won"), ("ring_theirs", "◯", "theirs can be won"))))
+        self.mini.arrow_color = colors["best"]
+        self.mini.update()
 
     def showEvent(self, event):  # noqa: N802 - Qt naming
         super().showEvent(event)
@@ -233,8 +253,10 @@ class LearnPanel(QWidget):
 
     # -- content -----------------------------------------------------------
     def set_content(self, fen: str, flipped: bool, ex: Explanation | None, mine: bool,
-                    eval_text: str, second_san: str | None = None) -> None:
-        key = (fen, flipped, ex, mine, eval_text, second_san)
+                    eval_text: str, second_san: str | None = None, opening: Opening | None = None,
+                    hint: str | None = None) -> None:
+        """``hint``: how to get the next hint, when only the piece to move is to be told yet."""
+        key = (fen, flipped, ex, mine, eval_text, second_san, opening, hint)
         if key == self._content_key:
             return
         old_fen = self._content_key[0] if self._content_key else None
@@ -243,10 +265,21 @@ class LearnPanel(QWidget):
         self._start = chess.Board(fen)
         self._flipped = flipped
         side = "White" if self._start.turn == chess.WHITE else "Black"
+        self.opening.setVisible(opening is not None)
+        if opening is not None:
+            self.opening.setText(f"<b>{html.escape(opening.name)}</b><br>"
+                                 f'<span style="color: #9a9a9a;">{opening.eco} · '
+                                 f"{html.escape(opening.status())}</span>")
+        hidden = hint is not None and ex is not None
         if ex is None:
             self.move_label.setText("Thinking…")
             self.reasons.setText("")
             self.threat.setText("")
+            self._line = []
+        elif hidden:
+            piece = self._start.piece_at(chess.parse_square(ex.move_uci[:2]))
+            self.move_label.setText(f"Hint: move the {NAME[piece.piece_type]} on {ex.move_uci[:2]}")
+            self.reasons.setText(html.escape(f"Where would you play it? {hint}"))
             self._line = []
         else:
             if mine:
@@ -254,11 +287,12 @@ class LearnPanel(QWidget):
             else:
                 self.move_label.setText(f"{side} will likely play {ex.move_san}  ({eval_text})")
             self.reasons.setText("".join(f"• {html.escape(r)}<br>" for r in ex.reasons).removesuffix("<br>"))
+            self._line = [chess.Move.from_uci(m.uci) for m in ex.line]
+        if ex is not None:
             self.threat.setText(ex.threat_text or "")
             self.threat.setVisible(bool(ex.threat_text))
-            self._line = [chess.Move.from_uci(m.uci) for m in ex.line]
-        self.second.setText(f"Second best (red arrow): {second_san}" if second_san else "")
-        self.second.setVisible(bool(second_san))
+        self.second.setText(f"Second best: {second_san}" if second_san and not hidden else "")
+        self.second.setVisible(bool(self.second.text()))
         # The search keeps refining the line: stay where the user stepped to as long as
         # the moves up to there are unchanged.
         if fen != old_fen or old_line[:self._step] != self._line[:self._step]:
@@ -279,7 +313,8 @@ class LearnPanel(QWidget):
         self.next_btn.setEnabled(self._step < len(self._line))
         self.last_btn.setEnabled(self._step < len(self._line))
         self.step_label.setText(f"{self._step}/{len(self._line)}" if self._line else "")
-        sans = [m.san for m in (self._content_key[2].line if self._content_key and self._content_key[2] else ())]
+        ex = self._content_key[2] if self._content_key else None
+        sans = [m.san for m in ex.line] if ex is not None and self._line else []
         parts = []
         for i, san in enumerate(sans):
             text = html.escape(san)

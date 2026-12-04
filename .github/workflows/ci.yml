@@ -1,5 +1,7 @@
 name: CI
 
+# Publishing a version: push a tag like v1.0.0. Once the tests pass, the Windows program
+# is built and put on the Releases page.
 on:
   push:
   pull_request:
@@ -25,8 +27,30 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt pyinstaller
-      - run: python -m PyInstaller --noconfirm --windowed --name ChessBoy --add-data "chessboy\templates.npz;chessboy" --add-data "assets\pieces\cburnett;assets\pieces\cburnett" run_chessboy.py
+      - run: python -m PyInstaller --noconfirm --windowed --name ChessBoy --add-data "chessboy\templates.npz;chessboy" --add-data "chessboy\openings.tsv.gz;chessboy" --add-data "assets\pieces\cburnett;assets\pieces\cburnett" run_chessboy.py
+      - run: |
+          Copy-Item LICENSE.md, README.md dist/ChessBoy
+          Copy-Item assets/pieces/LICENSES.md dist/ChessBoy/PIECE-LICENSES.md
       - uses: actions/upload-artifact@v4
         with:
           name: ChessBoy-windows
           path: dist/ChessBoy
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    needs: windows-exe
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ChessBoy-windows
+          path: ChessBoy
+      - run: zip -qr ChessBoy-windows.zip ChessBoy
+      - run: >
+          gh release create "$GITHUB_REF_NAME" ChessBoy-windows.zip --repo "$GITHUB_REPOSITORY"
+          --title "ChessBoy ${GITHUB_REF_NAME#v}" --generate-notes
+          --notes "**Windows:** download \`ChessBoy-windows.zip\`, unzip it and start \`ChessBoy.exe\`. No Python needed."
+        env:
+          GH_TOKEN: ${{ github.token }}

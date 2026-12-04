@@ -1,7 +1,8 @@
 import chessboy.chesscore as chess
 
 from chessboy.recognizer import plausible_material
-from chessboy.stability import next_fen, CONFIRM_S, HOLD_S, PositionFilter, follows_by_move
+from chessboy.stability import (CONFIRM_S, HOLD_S, PositionFilter, follows_by_move, next_fen,
+                                turns_after)
 
 START = chess.STARTING_FEN
 AFTER_E4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
@@ -80,3 +81,72 @@ def test_the_position_thought_ahead_is_the_one_that_will_be_shown():
         shown, _, _ = filt.update(read.fen(), False, False, float(i))
         assert shown == expected, move
     assert next_fen(shown, "a1a8") is None
+
+
+def read(board):
+    """What a screenshot tells about ``board``: only the pieces."""
+    seen = chess.Board(None)
+    for square in chess.SQUARES:
+        if board.piece_at(square):
+            seen.set_piece_at(square, board.piece_at(square))
+    return seen.fen()
+
+
+def follow(moves, skip=(), start=START):
+    """Every position shown while ``moves`` are played; ``skip``: moves no scan was in time for."""
+    board, filt, shown = chess.Board(start), PositionFilter(), []
+    filt.update(board.fen(), True, False, 0.0)
+    for i, move in enumerate(moves.split(), 1):
+        board.push(chess.Move.from_uci(move))
+        if i not in skip:
+            shown.append(filt.update(read(board), False, False, i * 0.3)[0])
+    return shown
+
+
+def test_en_passant_is_possible_right_after_the_pawn_went_two_squares():
+    *_, before, two_squares, captured = follow("e2e4 a7a6 e4e5 d7d5 e5d6")
+    assert before.split()[3] == "-"
+    assert two_squares.split()[1:4] == ["w", "KQkq", "d6"]
+    assert chess.Move.from_uci("e5d6") in chess.Board(two_squares).legal_moves
+    assert next_fen(two_squares, "e5d6") == captured        # shown at once, like any move
+    assert captured.split()[:2] == ["rnbqkbnr/1pp1pppp/p2P4/8/8/8/PPPP1PPP/RNBQKBNR", "b"]
+    black = follow("a2a3 d7d5 a3a4 d5d4 e2e4 d4e3")
+    assert black[-2].split()[3] == "e3"
+    assert next_fen(black[-2], "d4e3") == black[-1]
+    assert black[-1].split()[0] == "rnbqkbnr/ppp1pppp/8/8/P7/4p3/1PPP1PPP/RNBQKBNR"
+
+
+def test_en_passant_is_gone_one_move_later():
+    shown = follow("e2e4 a7a6 e4e5 d7d5 h2h3 h7h6")
+    assert [f.split()[3] for f in shown[-3:]] == ["d6", "-", "-"]
+
+
+def test_en_passant_is_kept_while_the_position_stays():
+    f = PositionFilter()
+    board = chess.Board()
+    f.update(START, True, False, 0.0)
+    for i, move in enumerate("e2e4 a7a6 e4e5 d7d5".split(), 1):
+        board.push(chess.Move.from_uci(move))
+        f.update(read(board), False, False, i * 0.3)
+    for now in (2.0, 3.0, 4.0):
+        assert f.update(read(board), False, False, now)[0].split()[3] == "d6"
+    assert f.update(None, False, False, 4.5)[0].split()[3] == "d6"
+
+
+def test_en_passant_when_a_move_was_missed():
+    assert follow("e2e4 a7a6 e4e5 d7d5", skip={3})[-1].split()[3] == "d6"      # e4e5 and d7d5 in one
+    captured = follow("e2e4 a7a6 e4e5 d7d5 e5d6", skip={4})[-1]                 # d7d5 and e5d6 in one
+    assert captured.split()[:2] == ["rnbqkbnr/1pp1pppp/p2P4/8/8/8/PPPP1PPP/RNBQKBNR", "b"]
+
+
+def test_a_single_step_allows_no_en_passant():
+    assert follow("e2e4 d7d6 e4e5 a7a6 a2a3 d6d5")[-1].split()[3] == "-"
+    # nor does a capture that would leave the king in check
+    pinned = follow("c7c5", start="4k3/2p5/8/KP5r/8/8/8/8 b - - 0 1")[-1]
+    assert pinned.split()[3] == "-"
+
+
+def test_the_shown_position_with_en_passant_does_not_confuse_whose_turn_it_is():
+    fen = "rnbqkbnr/1pp1pppp/p7/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 1"
+    after = "rnbqkbnr/1pp1ppp1/p6p/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq - 0 1"
+    assert turns_after(fen, after) == {chess.WHITE}          # Black moved: the shown turn was wrong

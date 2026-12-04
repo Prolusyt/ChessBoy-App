@@ -5,8 +5,26 @@ from __future__ import annotations
 import json
 import os
 import sys
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
+
+
+# Colours as "#aarrggbb": the first two digits are how opaque it is.
+DEFAULT_COLORS = {
+    "best": "#c8003088",          # lichess's engine-arrow blue
+    "second": "#aaaa1919",
+    "threat": "#afe67800",        # learn mode: what the opponent threatens / will play
+    "ring_mine": "#d7cd2323",     # learn mode: your piece can be won
+    "ring_theirs": "#d715781b",   # learn mode: you can win this piece
+}
+# Not Ctrl+Alt: that is AltGr, which types characters like € and @ on many keyboards.
+DEFAULT_HOTKEYS = {
+    "arrows": "Alt+Shift+A",
+    "hint": "Alt+Shift+H",
+    "engine": "Alt+Shift+E",
+    "learn": "Alt+Shift+L",
+    "bars": "Alt+Shift+B",
+}
 
 
 def data_dir() -> Path:
@@ -60,6 +78,13 @@ class Config:
     best_move_for: str = "bottom"
     # Also draw the engine's second-best move, as a red arrow (searches two lines).
     show_second_move: bool = True
+    # Give hints in steps: first only mark the piece to move, the arrow comes when asked for.
+    hint_steps: bool = False
+    # Write the opening's name above the biggest board (learn mode shows it in its panel).
+    show_opening: bool = True
+    colors: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_COLORS))
+    # Hotkeys that work in every program (Windows only); "" turns one off.
+    hotkeys: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_HOTKEYS))
     # Learn mode: explain the best move, show the opponent's threat and loose pieces,
     # and step through the engine's line in a panel beside the biggest board.
     learn_mode: bool = False
@@ -86,7 +111,11 @@ class Config:
             raw = {}
         names = {f.name for f in fields(cls)}
         for key, value in raw.items():
-            if key in names:
+            if key in ("colors", "hotkeys"):
+                known = getattr(cfg, key)     # only the entries written there are changed
+                if isinstance(value, dict):
+                    known.update({k: v for k, v in value.items() if k in known and isinstance(v, str)})
+            elif key in names:
                 setattr(cfg, key, value)
         if raw and raw.get("config_version", 1) < 2:
             # Version 1 saved its defaults, so these values can't be told from choices:

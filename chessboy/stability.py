@@ -17,6 +17,7 @@ has learned:
   bottom mean the board was really flipped on the page.
 - Castling stays ruled out for the rest of the game once a king or rook has
   been seen off its start square, even after it walks back.
+- A pawn seen to go two squares can be captured en passant, until the next move.
 - Any other change, such as pieces vanishing while being dragged or animated
   or a misread, must be read the same way for a moment before it is shown. A
   board that can't be read keeps its last position for a while instead of
@@ -60,7 +61,8 @@ def turns_after(old_fen: str, new_fen: str, plies: int = 2, trust_turn: bool = F
     found = set()
     for turn in ((old.turn,) if trust_turn else (old.turn, not old.turn)):
         board = old.copy(stack=False)
-        board.turn = turn
+        if turn != old.turn:
+            board.turn, board.ep_square = turn, None
         if not board.is_valid():
             continue
         plies_used = _reaches(board, target, plies)
@@ -74,16 +76,41 @@ def next_fen(fen: str, move: str) -> str | None:
     """The position as :class:`PositionFilter` will show it once ``move`` (UCI) is played.
 
     None if the move is not legal. Like every position read from the screen it has no
-    move counters and no en passant square.
+    move counters.
     """
     board = chess.Board(fen)
     played = chess.Move.from_uci(move)
     if not board.is_legal(played):
         return None
     board.push(played)
-    board.ep_square = None
     board.halfmove_clock, board.fullmove_number = 0, 1
     return board.fen()
+
+
+@lru_cache(maxsize=512)
+def with_en_passant(old_fen: str, new_fen: str) -> str:
+    """``new_fen`` with the en passant capture that the last move made possible, if it did.
+
+    ``new_fen`` arose from ``old_fen`` by one or two moves and its side to move is right.
+    So a pawn went two squares last exactly when the pieces with that pawn put back are
+    those of ``old_fen``, or one move away from them.
+    """
+    board = chess.Board(new_fen)
+    us, them = board.turn, not board.turn
+    for file in range(8):
+        target = chess.square(file, 5 if us == chess.WHITE else 2)     # where a pawn would capture
+        pawn, start = (target - 8, target + 8) if us == chess.WHITE else (target + 8, target - 8)
+        board.ep_square = target
+        if not (board.has_legal_en_passant() and board.is_valid()):
+            continue
+        before = chess.Board(new_fen)
+        before.set_piece_at(start, before.piece_at(pawn))
+        before.remove_piece_at(pawn)
+        before.turn = them
+        if before.board_fen() == _placement(old_fen) or \
+                them in turns_after(old_fen, before.fen(), plies=1):
+            return board.fen()
+    return new_fen
 
 
 def follows_by_move(old_fen: str, new_fen: str, plies: int = 2) -> bool:
@@ -140,6 +167,7 @@ class PositionFilter:
         self.fen: str | None = None
         self.flipped = False
         self.source = GUESS                       # how the side to move is known
+        self.game = 0                             # counts up when a position did not come from a move
         self._pending: tuple[str, bool] | None = None
         self._pending_since = 0.0
         self._turn_pending: bool | None = None
@@ -189,7 +217,11 @@ class PositionFilter:
         turns = self._moves_to(fen)
         if turns:
             if len(turns) == 1:
-                self._accept(_with_turn(fen, next(iter(turns))), MOVE, flipped, by_move=True)
+                turn = next(iter(turns))
+                fen = _with_turn(fen, turn)
+                if _turn(fen) == turn:
+                    fen = with_en_passant(self.fen, fen)
+                self._accept(fen, MOVE, flipped, by_move=True)
             else:
                 self._accept(fen, source, flipped, by_move=True)
             return self._result()
@@ -238,6 +270,7 @@ class PositionFilter:
         if not by_move:
             # A new game or a position jumped to: only its pieces tell what may castle.
             self._no_castling = 0
+            self.game += 1
         fen = self._castling(fen)
         self.fen, self.source, self.flipped = fen, source, flipped
         self._pending = self._turn_pending = None

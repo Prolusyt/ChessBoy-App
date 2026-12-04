@@ -100,6 +100,21 @@ def test_a_position_on_screen_stops_thinking_ahead(silent_service):
     assert wait_for(lambda: svc._busy == {NEW}, 3)
 
 
+def test_new_limits_apply_to_the_position_on_screen(silent_service):
+    svc, seen = silent_service
+    svc.set_wanted([OLD])
+    assert wait_for(lambda: OLD in svc._cache, 10)
+    svc.set_limits(40, 90)                       # while it is searched: it is taken up again
+    assert wait_for(lambda: svc._running.get(OLD) is not None and not svc._cache[OLD].final, 3)
+    svc._store(OLD, replace(svc._cache[OLD], final=True))
+    svc.set_limits(30, 10)
+    assert svc._cache[OLD].final                 # less than it had: nothing to do
+    assert (svc.depth, svc.max_time) == (30, 10)
+    svc.set_limits(50, 10)
+    assert not svc._cache[OLD].final
+    assert wait_for(lambda: svc._busy == {OLD}, 3)
+
+
 def test_the_next_position_goes_to_the_engine_that_knows_the_game():
     svc = EvalService("none", lambda f, e: None, workers=1)
     svc.close()
@@ -160,3 +175,38 @@ def test_engines_leave_the_processor_to_the_screen_reader_and_other_programs(mon
     flags = started[0]["creationflags"]
     assert flags & 0x08000000      # no console window
     assert flags & 0x00004000      # below-normal priority
+
+# Answers every search with its full depth limit at once.
+QUICK_ENGINE = SILENT_ENGINE.replace("""print("info depth 12 score cp 20 nodes 100 pv e2e4")""",
+                                     """d = line.split()[line.split().index("depth") + 1]
+        print("info depth", d, "score cp", d, "nodes 100 pv e2e4")
+        print("bestmove e2e4")""")
+
+
+def test_lower_limits_keep_the_deeper_result_and_late_ones_search_on(tmp_path, monkeypatch):
+    script = tmp_path / "engine.py"
+    script.write_text(QUICK_ENGINE, encoding="utf-8")
+    real = uci.subprocess.Popen
+    monkeypatch.setattr(uci.subprocess, "Popen",
+                        lambda cmd, **kw: real([sys.executable, "-u", str(script)], **kw))
+    svc = EvalService("quick", lambda f, e: None, workers=1, max_time=60, depth=10)
+    try:
+        # known up to depth 18 when the search is taken up again with a lower limit
+        svc._cache[OLD] = engine_mod.Evaluation(18, None, 18, False, "e2e4", ("e2e4",))
+        svc.set_wanted([OLD])
+        assert wait_for(lambda: svc._cache[OLD].final, 10)
+        assert svc._cache[OLD].depth == 18
+        # raised between the end of a search and its last word
+        store, raised = svc._store, []
+
+        def late(fen, ev):
+            if fen == NEW and not raised:
+                raised.append(1)
+                svc.depth = 20
+            store(fen, ev)
+        monkeypatch.setattr(svc, "_store", late)
+        svc.set_wanted([NEW])
+        assert wait_for(lambda: NEW in svc._cache and svc._cache[NEW].final, 10)
+        assert svc._cache[NEW].depth == 20
+    finally:
+        svc.close()
