@@ -119,6 +119,7 @@ class EvalService:
         self._ahead: list[str] = []           # likely next positions, for idle engines
         self._busy: set[str] = set()
         self._running: dict[str, uci.Engine] = {}   # which engine is on which position
+        self._loading: set[uci.Engine] = set()      # started, but not ready yet
         self._failures: dict[str, int] = {}   # positions the engine crashed on
         self._cache: OrderedDict[str, Evaluation] = OrderedDict()
         self._stopping = False
@@ -164,18 +165,32 @@ class EvalService:
                 engine.stop_search()                       # it goes on with the new limits
             self._cv.notify_all()
 
+    def gave_up(self, fen: str) -> bool:
+        """The engine crashed or hung on this position: no result will come."""
+        with self._cv:
+            return self._failures.get(fen, 0) >= MAX_FAILURES
+
+    def forget(self) -> None:
+        """Search every position anew, e.g. so that the next game is another one."""
+        with self._cv:
+            self._cache.clear()
+            self._failures.clear()
+
     def _stop_useless(self) -> None:
         for fen, engine in self._running.items():
             if not self._has_use(fen):
                 engine.stop_search()         # frees its cores for the new position
 
-    def close(self) -> None:
+    def close(self, wait: bool = True) -> None:
+        """End all engines. Without ``wait`` they do it on their own in a moment."""
         with self._cv:
             self._stopping = True
             for engine in self._running.values():
                 engine.stop_search()
+            for engine in self._loading:
+                engine.process.kill()        # Lc0 can take minutes, and asks for graphics memory
             self._cv.notify_all()
-        for t in self._threads:
+        for t in self._threads if wait else ():
             t.join(timeout=3)
 
     def _done(self, fen: str) -> bool:
@@ -246,15 +261,22 @@ class EvalService:
                     timeout = LC0_START_TIMEOUT if self.kind == "lc0" else 10.0
                     engine = uci.Engine.popen(self.engine_path, timeout=timeout,
                                                                  **kwargs)
+                    with self._cv:
+                        if self._stopping:
+                            break
+                        self._loading.add(engine)
                     engine.configure(engine_options(engine.options, self._options, self.elo))
                     engine.ping()
                 with self._cv:
+                    self._loading.discard(engine)
                     self._running[fen] = engine
                 self._analyse(engine, fen)
             except (uci.EngineError, uci.EngineTerminatedError, OSError,
                     TimeoutError) as exc:
-                log.warning("engine failed on %s: %s", fen, exc)
+                if not self._stopping:
+                    log.warning("engine failed on %s: %s", fen, exc)
                 with self._cv:
+                    self._loading.discard(engine)
                     if len(self._failures) > 1000:
                         self._failures.clear()
                     self._failures[fen] = self._failures.get(fen, 0) + 1

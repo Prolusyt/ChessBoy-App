@@ -62,7 +62,7 @@ class MiniBoard(QWidget):
             self._renderers[code] = renderer
         return self._renderers[code]
 
-    def _rect(self, square: int, side: float, cell: float) -> QRectF:
+    def _rect(self, square: int, cell: float) -> QRectF:
         f, r = chess.square_file(square), chess.square_rank(square)
         col, row = (7 - f, r) if self.flipped else (f, 7 - r)
         return QRectF(col * cell, row * cell, cell, cell)
@@ -74,35 +74,43 @@ class MiniBoard(QWidget):
         return True
 
     def paintEvent(self, event):  # noqa: N802
-        side = min(self.width(), self.height())
-        cell = side / 8
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        for sq in chess.SQUARES:
-            light = (chess.square_file(sq) + chess.square_rank(sq)) % 2 == 1
-            p.fillRect(self._rect(sq, side, cell), LIGHT if light else DARK)
-        if self.last_move is not None:
-            for sq in (self.last_move.from_square, self.last_move.to_square):
-                p.fillRect(self._rect(sq, side, cell), QColor(155, 199, 0, 105))
-        font = QFont()
-        font.setPixelSize(int(cell * 0.8))
-        p.setFont(font)
+        self.paint(p, self._cell())
+        p.end()
+
+    def _cell(self) -> float:
+        return min(self.width(), self.height()) / 8
+
+    def paint(self, p: QPainter, cell: float) -> None:
+        self._paint_squares(p, cell)
         for sq, piece in self.board.piece_map().items():
-            rect = self._rect(sq, side, cell)
-            code = ("w" if piece.color else "b") + piece.symbol().upper()
-            renderer = self._renderer(code)
-            if renderer is not None:
-                renderer.render(p, rect)
-            else:
-                p.setPen(QColor(20, 20, 20))
-                p.drawText(rect, Qt.AlignCenter, GLYPHS[piece.symbol()])
+            self._paint_piece(p, piece, self._rect(sq, cell))
         if self.next_move is not None and self.next_move.from_square != self.next_move.to_square:
-            a = self._rect(self.next_move.from_square, side, cell).center()
-            b = self._rect(self.next_move.to_square, side, cell).center()
+            a = self._rect(self.next_move.from_square, cell).center()
+            b = self._rect(self.next_move.to_square, cell).center()
             p.setPen(Qt.NoPen)
             p.setBrush(self.arrow_color)
             p.drawPath(_arrow(a, b, cell))
-        p.end()
+
+    def _paint_squares(self, p: QPainter, cell: float) -> None:
+        for sq in chess.SQUARES:
+            light = (chess.square_file(sq) + chess.square_rank(sq)) % 2 == 1
+            p.fillRect(self._rect(sq, cell), LIGHT if light else DARK)
+        if self.last_move is not None:
+            for sq in (self.last_move.from_square, self.last_move.to_square):
+                p.fillRect(self._rect(sq, cell), QColor(155, 199, 0, 105))
+
+    def _paint_piece(self, p: QPainter, piece: chess.Piece, rect: QRectF) -> None:
+        renderer = self._renderer(("w" if piece.color else "b") + piece.symbol().upper())
+        if renderer is not None:
+            renderer.render(p, rect)
+            return
+        font = QFont()
+        font.setPixelSize(int(rect.height() * 0.8))
+        p.setFont(font)
+        p.setPen(QColor(20, 20, 20))
+        p.drawText(rect, Qt.AlignCenter, GLYPHS[piece.symbol()])
 
 
 def _arrow(a: QPointF, b: QPointF, cell: float) -> QPainterPath:

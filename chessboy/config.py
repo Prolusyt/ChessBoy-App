@@ -24,6 +24,7 @@ DEFAULT_HOTKEYS = {
     "engine": "Alt+Shift+E",
     "learn": "Alt+Shift+L",
     "bars": "Alt+Shift+B",
+    "play": "Alt+Shift+P",
 }
 
 
@@ -94,6 +95,11 @@ class Config:
     # Strength (Elo) of the suggested move; 0 = full strength. Stockfish accepts
     # roughly 1320..3190. The evaluation bar always uses full strength.
     engine_elo: int = 0
+    # The play board: whether an engine is the opponent, its strength (Elo; 0 = full strength),
+    # and whether the bar and the arrows are shown there too.
+    play_engine: bool = True
+    play_elo: int = 1500
+    play_help: bool = True
     enabled_on_start: bool = True
     # Format of this file; older files are upgraded on load.
     config_version: int = 2

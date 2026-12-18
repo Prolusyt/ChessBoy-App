@@ -271,6 +271,15 @@ class Scanner:
         self._watched = watched
         return boards, learned
 
+    def look_once(self, screens: list[ScreenGeometry]) -> list[FoundBoard]:
+        """Every board on the screens right now. What ``scan`` follows stays as it is."""
+        boards = []
+        for screen in screens:
+            view = self._look(screen)
+            boards += [_found(screen, view, region, rec)
+                       for region, rec, _, _ in self._read(view.img, view.regions, settled=False)]
+        return boards
+
     @property
     def unsettled(self) -> bool:
         """The last peek saw a move that may not have come to rest yet."""

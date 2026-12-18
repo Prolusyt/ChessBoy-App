@@ -9,14 +9,15 @@ working even without a compositor on Linux).
 from __future__ import annotations
 
 import math
+import os
 import sys
 from dataclasses import dataclass
 
 from . import chesscore as chess
 from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer
-from PySide6.QtGui import (QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPolygonF,
+from PySide6.QtGui import (QColor, QFont, QFontMetrics, QGuiApplication, QPainter, QPainterPath, QPen, QPolygonF,
                            QRegion)
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QApplication, QWidget
 
 from .config import DEFAULT_COLORS
 from .engine import Evaluation
@@ -58,16 +59,40 @@ class BarState:
                     or self.hint is not None)
 
 
-def exclude_from_capture(widget: QWidget) -> None:
-    """Keep our bars out of screenshots so they never confuse detection (Windows 10 2004+)."""
+def exclude_from_capture(widget: QWidget, on: bool = True) -> bool:
+    """Keep our bars out of screenshots so they never confuse detection (Windows 10 2004+).
+
+    A screenshot then shows what is behind the window. Returns whether that works here.
+    """
     if sys.platform != "win32":
-        return
+        return False
     try:
         import ctypes
         WDA_EXCLUDEFROMCAPTURE = 0x11
-        ctypes.windll.user32.SetWindowDisplayAffinity(int(widget.winId()), WDA_EXCLUDEFROMCAPTURE)
+        return bool(ctypes.windll.user32.SetWindowDisplayAffinity(
+            int(widget.winId()), WDA_EXCLUDEFROMCAPTURE if on else 0))
     except Exception:  # noqa: BLE001 - older Windows: bars may be captured, which is harmless
-        pass
+        return False
+
+
+def is_in_front(widget: QWidget) -> bool:
+    """Is nothing of another program covering the middle of ``widget``?"""
+    center = widget.rect().center()
+    if QGuiApplication.platformName() != "windows":
+        return QApplication.topLevelAt(widget.mapToGlobal(center)) is not None
+    # Qt would also find our own arrows, which lie over the windows of other programs too.
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.WinDLL("user32")
+    user32.WindowFromPoint.argtypes, user32.WindowFromPoint.restype = [wintypes.POINT], wintypes.HWND
+    top = widget.window()
+    ratio = top.devicePixelRatioF()
+    at = widget.mapTo(top, center)
+    point = wintypes.POINT(round(at.x() * ratio), round(at.y() * ratio))
+    user32.ClientToScreen(wintypes.HWND(int(top.winId())), ctypes.byref(point))
+    owner = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(wintypes.HWND(user32.WindowFromPoint(point)), ctypes.byref(owner))
+    return owner.value == os.getpid()
 
 
 class BarWindow(QWidget):

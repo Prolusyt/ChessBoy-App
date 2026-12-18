@@ -11,7 +11,7 @@ import time
 from dataclasses import replace
 
 from . import chesscore as chess
-from PySide6.QtCore import QObject, QPoint, QRect, QThread, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, QPoint, QRect, Qt, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
@@ -22,11 +22,13 @@ from .engine import AHEAD_DEPTH, EvalService, Evaluation
 from .hotkeys import ACTIONS, Hotkeys
 from .learn_panel import LearnPanel
 from .openings import Opening, OpeningTracker
-from .overlay import BarState, OverlayManager
+from .overlay import BarState, OverlayManager, exclude_from_capture, is_in_front
+from .play import as_on_screen
+from .play_window import NOBODY, PlayWindow
 from .privacy import RedactingFormatter
 from .scanner import FoundBoard, Scanner, ScreenGeometry
 from .settings_window import SettingsWindow
-from .stability import PositionFilter, next_fen
+from .stability import PositionFilter, next_fen, rotated
 from .teacher import Explanation, explain, threat_fen
 
 log = logging.getLogger(__name__)
@@ -36,6 +38,11 @@ SETTLE_S = 0.15      # how long a scan that is due waits for a moving piece
 OUT_OF_BOOK_S = 12   # how long the line above the board still tells that known theory was left
 RESTART_MS = 700     # engine settings apply once the slider has rested this long
 BOARD_GRACE_S = 0.9  # a board missed by a scan or two (e.g. while an arrow is drawn) keeps its bar
+
+PLAY_ID = -1         # the play board's id among the boards
+REPLY_S = 1.0        # how long the opponent on the play board thinks about a move
+PLACE_S = 1.0        # a scan may still show the play board where it was this long ago
+UNCOVER_MS = 150     # how long the play board takes to be gone from screenshots, or back in them
 
 # Choices for the strength of the suggested move (Elo; 0 = full strength).
 STRENGTH_LEVELS = [
@@ -53,6 +60,7 @@ STRENGTH_LEVELS = [
 class ScanThread(QThread):
     boards_found = Signal(list)        # list[FoundBoard]
     learned = Signal(int)              # number of piece sets learned on request
+    looked = Signal(list)              # list[FoundBoard], the answer to ``look_requested``
 
     def __init__(self, cfg: Config):
         super().__init__()
@@ -61,6 +69,7 @@ class ScanThread(QThread):
         self.enabled = True
         self.learn_requested = False
         self.forget_requested = False
+        self.look_requested = False
         self._stop = False
 
     def stop(self) -> None:
@@ -76,6 +85,14 @@ class ScanThread(QThread):
             if self.forget_requested:
                 self.forget_requested = False
                 scanner.forget_learned()
+            if self.look_requested:             # also while paused
+                self.look_requested = False
+                try:
+                    boards = scanner.look_once(list(self.screens))
+                except Exception:  # noqa: BLE001 - e.g. a locked screen
+                    log.exception("could not look at the screen")
+                    boards = []
+                self.looked.emit(boards)
             if self.enabled and self.screens:
                 learn = self.learn_requested
                 self.learn_requested = False
@@ -93,7 +110,7 @@ class ScanThread(QThread):
     def _watch(self, scanner: Scanner, until: float) -> None:
         """Wait for the next scan at ``until``, but report a move on a known board at once."""
         pause = PEEK_PAUSE_MS / 1000
-        while not self._stop:
+        while not self._stop and not self.look_requested:
             if not (self.enabled and self.screens):
                 self.msleep(50)
                 if (self.enabled and self.screens) or time.monotonic() >= until:
@@ -127,6 +144,7 @@ class EngineBridge(QObject):
     style_failed = Signal(str, str)    # aggressive engine key, error
     failed = Signal(str)
     status = Signal(str)
+    reply = Signal(str, str)           # the play board: position, the opponent's move
 
 
 def _tells_next_moves(ev: Evaluation) -> bool:
@@ -171,6 +189,17 @@ class App(QObject):
         self._restart_needed = False
         self.panel: LearnPanel | None = None
         self._panel_board: int | None = None
+        self.play: PlayWindow | None = None
+        self._opponent: EvalService | None = None     # the engine that plays on the play board
+        self._opponent_gone = False                   # it crashed, and no other one was picked yet
+        self._no_engine = False                       # no engine could be started
+        self._places: list[tuple[float, QRect]] = []  # where the play board's board was lately
+        self._taking = False                          # a position is being read for the play board
+        self._taken: tuple = ((), 0)                  # boards seen then, and which one was taken
+        self._opponent_timer = QTimer(self, interval=1000)
+        self._opponent_timer.timeout.connect(self._check_opponent)
+        self._placed_timer = QTimer(self, singleShot=True, interval=40)
+        self._placed_timer.timeout.connect(self._show_play_board)
 
         self.bridge = EngineBridge()
         self.bridge.result.connect(self._on_result)
@@ -178,12 +207,14 @@ class App(QObject):
         self.bridge.failed.connect(self._on_engine_failed)
         self.bridge.status.connect(lambda msg: self._notify(msg))
         self.bridge.style_failed.connect(self._on_style_failed)
+        self.bridge.reply.connect(self._on_reply, Qt.QueuedConnection)
         self._engine_actions: dict[str, QAction] = {}
 
         self.scan = ScanThread(self.cfg)
         self.scan.enabled = self.cfg.enabled_on_start
         self.scan.boards_found.connect(self._on_boards)
         self.scan.learned.connect(self._on_learned)
+        self.scan.looked.connect(self._on_looked)
 
         self._hotkey_actions: dict[str, tuple[QAction, str]] = {}
         self._hotkey_problems: dict[str, str] = {}
@@ -200,6 +231,7 @@ class App(QObject):
 
     # -- engine --------------------------------------------------------------
     def _start_engine(self, update: bool = False) -> None:
+        self._no_engine = False
         if self.cfg.engine == "lc0" and not update:
             setup = find_lc0(self.cfg)
             if setup is not None:
@@ -292,28 +324,30 @@ class App(QObject):
             if gen == self._engine_gen:  # drop late results of a replaced engine pool
                 self.bridge.result.emit(fen, ev)
 
-        if kind == "lc0":
-            setup = find_lc0(self.cfg)
-            extra = {"WeightsFile": str(setup.weights)} if setup else {}
-            if self.cfg.lc0_backend:
-                extra["Backend"] = self.cfg.lc0_backend
-            self.engine = EvalService(path, on_result, workers=self.cfg.lc0_engines,
-                                      max_time=self.cfg.max_time, kind="lc0", extra_options=extra,
-                                      multipv=2 if self.cfg.show_second_move else 1)
-        else:
-            # The aggressive engines have no Elo limit: they always play their own style.
-            self.engine = EvalService(path, on_result,
-                                      workers=self.cfg.engines, threads=self.cfg.engine_threads,
-                                      hash_mb=self.cfg.hash_mb, depth=self.cfg.depth,
-                                      max_time=self.cfg.max_time,
-                                      elo=self.cfg.engine_elo if kind == "stockfish" else 0,
-                                      multipv=2 if self.cfg.show_second_move else 1)
+        self.engine = self._service(
+            on_result, self.cfg.lc0_engines if kind == "lc0" else self.cfg.engines, self.cfg.max_time,
+            self.cfg.engine_elo, multipv=2 if self.cfg.show_second_move else 1)
+        self._new_opponent()
         self.evals.clear()
         self._last_eval.clear()
         self._update_status()
         self._push_wanted()
         self._refresh_overlays()
         log.info("using %s at %s (strength %s)", name, path, self.cfg.engine_elo or "full")
+
+    def _service(self, on_result, workers: int, max_time: float, elo: int, multipv: int = 1) -> EvalService:
+        """The chosen engine, ready to work on positions."""
+        if self._engine_kind == "lc0":
+            setup = find_lc0(self.cfg)
+            extra = {"WeightsFile": str(setup.weights)} if setup else {}
+            if self.cfg.lc0_backend:
+                extra["Backend"] = self.cfg.lc0_backend
+            return EvalService(self._engine_path, on_result, workers=workers, max_time=max_time, kind="lc0",
+                               extra_options=extra, multipv=multipv)
+        # The aggressive engines have no Elo limit: they always play their own style.
+        return EvalService(self._engine_path, on_result, workers=workers, threads=self.cfg.engine_threads,
+                           hash_mb=self.cfg.hash_mb, depth=self.cfg.depth, max_time=max_time,
+                           elo=elo if self._engine_kind == "stockfish" else 0, multipv=multipv)
 
     def _set_strength(self, elo: int) -> None:
         self._set_cfg("engine_elo", elo)
@@ -355,6 +389,8 @@ class App(QObject):
     def _on_engine_failed(self, message: str) -> None:
         if self.engine is None:  # a failed update keeps the engine that already works
             self.engine_name = "Stockfish unavailable"
+            self._no_engine = True
+            self._ask_opponent()
         self._update_status()
         self._notify(f"{message}\nSet \"engine_path\" in the settings file to a Stockfish binary.")
 
@@ -370,11 +406,11 @@ class App(QObject):
             self.engine.set_wanted(self._wanted_fens())
 
     def _likely_fens(self) -> list[str]:
-        """Positions after the engine's favourite moves on the biggest board."""
-        readable = [b for b in self.boards.values() if b.fen]
-        if not self.cfg.think_ahead or not readable:
+        """Positions after the engine's favourite moves on the main board."""
+        main = self._main_board()
+        if not self.cfg.think_ahead or main is None:
             return []
-        fen = max(readable, key=lambda b: b.size).fen
+        fen = self.boards[main].fen
         ev = self.evals.get(fen)
         if ev is None or not _tells_next_moves(ev):
             return []
@@ -391,13 +427,18 @@ class App(QObject):
                 fens.append(threat)
         return fens
 
+    def _main_board(self) -> int | None:
+        """The board the user is most likely busy with: the play board, else the biggest one."""
+        readable = [bid for bid, b in self.boards.items() if b.fen]
+        return max(readable, key=lambda bid: (bid == PLAY_ID, self.boards[bid].size), default=None)
+
     # -- learn mode ------------------------------------------------------------
     def _learn_board(self) -> tuple[int, FoundBoard] | None:
-        """The board learn mode explains: the biggest readable one on screen."""
-        if not self.cfg.learn_mode or not self.scan.enabled:
+        """The board learn mode explains."""
+        bid = self._main_board()
+        if not self.cfg.learn_mode or not self.scan.enabled or bid is None:
             return None
-        readable = [(bid, b) for bid, b in self.boards.items() if b.fen]
-        return max(readable, key=lambda item: item[1].size) if readable else None
+        return bid, self.boards[bid]
 
     def _user_color(self, b: FoundBoard) -> bool:
         return chess.BLACK if b.flipped else chess.WHITE
@@ -501,7 +542,8 @@ class App(QObject):
         for bid, b in self.boards.items():
             if not b.fen:
                 continue
-            opening = self._openings.setdefault(bid, OpeningTracker()).update(b.fen, self.filters[bid].game)
+            game = self.play.number if bid == PLAY_ID else self.filters[bid].game
+            opening = self._openings.setdefault(bid, OpeningTracker()).update(b.fen, game)
             if opening is None or opening.in_book:
                 self._left_book.pop(bid, None)
             else:
@@ -542,7 +584,8 @@ class App(QObject):
 
     def _on_hotkey(self, action: str) -> None:
         {"arrows": self.best_action.toggle, "hint": self._next_hint, "engine": self._next_engine,
-         "learn": self.learn_action.toggle, "bars": self.enabled_action.toggle}[action]()
+         "learn": self.learn_action.toggle, "bars": self.enabled_action.toggle,
+         "play": self._take_position}[action]()
 
     def _working_hotkey(self, action: str) -> str:
         """The hotkey for ``action``, or "" if there is none that works."""
@@ -573,14 +616,21 @@ class App(QObject):
     # -- boards --------------------------------------------------------------
     @Slot(list)
     def _on_boards(self, found: list) -> None:
+        if self._taking and self.scan.enabled:
+            return               # the play board is missing in these pictures
         now = time.monotonic()
         if not self.scan.enabled:
             found = []
         found = [b for b in found if not self._in_panel(b)]
+        self._note_place(now)
+        others = [b for b in found if not self._is_play_board(b)]
+        if len(others) < len(found):
+            self._seen[PLAY_ID] = now
+        found = [b for b in others if not self._was_play_board(b)]
         # Keep the id of a board that only moved a little (scrolling, re-detection
         # jitter) so its bar window is reused instead of recreated.
         new: dict[int, FoundBoard] = {}
-        unclaimed = dict(self.boards)
+        unclaimed = {bid: b for bid, b in self.boards.items() if bid != PLAY_ID}
         for b in found:
             match = None
             for bid, old in unclaimed.items():
@@ -603,9 +653,15 @@ class App(QObject):
             for bid, old in unclaimed.items():
                 if now - self._seen.get(bid, 0.0) < BOARD_GRACE_S:
                     new[bid] = old
-        for bid in list(self.filters):
+            played = self._played_board()
+            if played is not None and now - self._seen.get(PLAY_ID, -BOARD_GRACE_S) < BOARD_GRACE_S:
+                new = {PLAY_ID: played, **new}         # first: its analysis comes first too
+        self._show_boards(new, now)
+
+    def _show_boards(self, new: dict[int, FoundBoard], now: float) -> None:
+        for bid in list(self._seen):
             if bid not in new:
-                del self.filters[bid]
+                self.filters.pop(bid, None)
                 self._seen.pop(bid, None)
                 self._last_eval.pop(bid, None)
         changed = sorted((k, b.fen) for k, b in new.items()) != \
@@ -620,12 +676,223 @@ class App(QObject):
             self._update_status()
         self._refresh_overlays()
 
+    # -- play board ----------------------------------------------------------
+    def _show_play(self) -> PlayWindow:
+        """The play board's window, in front of the others."""
+        if self.play is None:
+            self.play = PlayWindow(self.cfg.play_help)
+            self.play.setWindowIcon(tray_icon())
+            self.play.changed.connect(self._on_played)
+            self.play.placed.connect(self._on_placed)
+            self.play.closed.connect(self._on_play_closed)
+            self.play.take_requested.connect(self._take_position)
+            self.play.new_game.connect(lambda: self._opponent and self._opponent.forget())
+            self.play.opponent_changed.connect(self._set_opponent)
+            self.play.help_changed.connect(self._set_play_help)
+            self._offer_opponents()
+        if self.play.isMinimized():
+            self.play.showNormal()
+        self.play.show()
+        self.play.raise_()
+        self.play.activateWindow()
+        return self.play
+
+    def _open_play(self) -> None:
+        self._show_play()
+        self._on_played()
+
+    def _played_board(self) -> FoundBoard | None:
+        """The play board as if it had been read from the screen, if it is to have a bar."""
+        if self.play is None or not self.play.isVisible() or not self.cfg.play_help:
+            return None
+        rect, fen = self.play.board_rect(), self.play.fen()
+        return FoundBoard(rect.x(), rect.y(), rect.width(), as_on_screen(fen) if fen else None,
+                          self.play.flipped, True)
+
+    def _is_play_board(self, b: FoundBoard) -> bool:
+        """Is this the play board, as the scan found it, and not something in front of it?"""
+        if self.play is None or not self.play.isVisible():
+            return False
+        rect = self.play.board_rect()
+        return self._fits(b, rect) and is_in_front(self.play.board)
+
+    @staticmethod
+    def _fits(b: FoundBoard, rect: QRect) -> bool:
+        center = rect.center()
+        return abs(b.size - rect.width()) < 0.1 * b.size and \
+            abs(b.x + b.size / 2 - center.x()) < 0.25 * b.size and \
+            abs(b.y + b.size / 2 - center.y()) < 0.25 * b.size
+
+    def _note_place(self, now: float) -> None:
+        self._places = [(at, rect) for at, rect in self._places if now - at < PLACE_S]
+        if self.play is not None and self.play.isVisible() and not self.play.isMinimized():
+            self._places.append((now, self.play.board_rect()))
+
+    def _was_play_board(self, b: FoundBoard) -> bool:
+        """Is this the play board in a picture from before it was moved, closed or minimised?"""
+        here = self.play.board_rect() if self.play is not None and self.play.isVisible() \
+            and not self.play.isMinimized() else None
+        return any(rect != here and self._fits(b, rect) for _, rect in self._places)
+
+    def _left_place(self) -> None:
+        """The play board was still where it was noted last, until just now."""
+        if self._places:
+            self._places[-1] = (time.monotonic(), self._places[-1][1])
+
+    def _on_placed(self) -> None:
+        self._left_place()
+        self._note_place(time.monotonic())
+        self._placed_timer.start()
+
+    def _show_play_board(self) -> None:
+        """Bring the bar and the arrows to what the play board shows now, without a scan."""
+        if PLAY_ID not in self.boards:
+            return
+        new = {bid: b for bid, b in self.boards.items() if bid != PLAY_ID}
+        played = self._played_board()
+        if played is not None:
+            new = {PLAY_ID: played, **new}
+        self._show_boards(new, time.monotonic())
+
+    def _on_played(self) -> None:
+        self._show_play_board()
+        self._ask_opponent()
+
+    def _on_play_closed(self) -> None:
+        self._left_place()
+        self._opponent_gone = False
+        self._new_opponent()
+        self._show_play_board()
+
+    def _set_play_help(self, on: bool) -> None:
+        self._set_cfg("play_help", on)
+        self._show_play_board()          # switched on, it comes with the next scan
+
+    # its opponent
+    def _offer_opponents(self) -> None:
+        if self.play is None:
+            return
+        name = self._engine_label or self.engine_name
+        choices = [(0, name)]             # only Stockfish can play weaker than it is
+        if self._engine_kind == "stockfish":
+            levels, own = list(STRENGTH_LEVELS), self.cfg.play_elo
+            if all(elo != own for elo, _ in levels):
+                levels.append((own, f"{own} Elo (from settings)"))
+            choices = [(elo, f"{name}: {text}") for elo, text in levels]
+        self.play.set_opponents(choices, self.cfg.play_elo if self.cfg.play_engine and
+                                not self._opponent_gone else NOBODY)
+
+    def _set_opponent(self, elo: int) -> None:
+        self._opponent_gone = False
+        self._set_cfg("play_engine", elo != NOBODY)
+        if elo != NOBODY and self._engine_kind == "stockfish":
+            self._set_cfg("play_elo", elo)
+        self._close_opponent()
+
+    def _new_opponent(self) -> None:
+        """The engine was switched, or the play board closed."""
+        self._close_opponent()
+        self._offer_opponents()
+        self._ask_opponent()
+
+    def _close_opponent(self) -> None:
+        self._opponent_timer.stop()
+        service, self._opponent = self._opponent, None
+        if service is not None:
+            service.close(wait=False)
+
+    def _ask_opponent(self) -> None:
+        """Have the opponent think, if it is its turn (an answer comes to ``_on_reply``)."""
+        if self.play is None or not self.play.isVisible() or not self.play.engine_to_move():
+            self._opponent_timer.stop()
+            if self._opponent is not None:
+                self._opponent.set_wanted([])
+            return
+        if self.engine is None:
+            if self._no_engine:
+                self._lose_opponent()
+            return                       # else it is still starting, and _launch asks again
+        if self._opponent is None:
+            def on_result(fen: str, ev: Evaluation) -> None:
+                if ev.final and ev.best_move:
+                    self.bridge.reply.emit(fen, ev.best_move)
+            self._opponent = self._service(on_result, 1, REPLY_S, max(0, self.play.opponent))
+        self._opponent.set_wanted([self.play.fen()])
+        self._opponent_timer.start()
+
+    @Slot(str, str)
+    def _on_reply(self, fen: str, move: str) -> None:
+        if self.play is not None and self.play.isVisible():
+            self.play.engine_move(fen, move)
+
+    def _check_opponent(self) -> None:
+        if self._opponent is not None and self.play.engine_to_move() and \
+                self._opponent.gave_up(self.play.fen()):
+            self._lose_opponent()
+
+    def _lose_opponent(self) -> None:
+        self._opponent_gone = True
+        self._close_opponent()
+        self.play.opponent_failed()
+
+    # taking over a position
+    def _take_position(self) -> None:
+        """Read the boards on the screen, also what the play board hides, to play on from one."""
+        if self._taking:
+            return
+        self._taking = True
+        if self.play is not None and self.play.isVisible():
+            self.play.say("Looking at the screen…")
+            if not exclude_from_capture(self.play):
+                self.play.hide()
+        QTimer.singleShot(UNCOVER_MS, self._look_at_screen)
+
+    def _look_at_screen(self) -> None:
+        self.scan.look_requested = True
+
+    @Slot(list)
+    def _on_looked(self, boards: list) -> None:
+        if not self._taking:
+            return
+        play = self._show_play()
+        exclude_from_capture(play, False)
+        QTimer.singleShot(2 * UNCOVER_MS, self._end_taking)
+        boards = [b for b in boards if not self._in_panel(b)]
+        readable = sorted((b for b in boards if b.fen), key=lambda b: -b.size)
+        if not readable:
+            play.say("There is a chessboard on the screen, but its pieces can't be read. Try showing it bigger."
+                     if boards else "There is no chessboard to be seen on the screen.")
+            self._on_played()            # the game goes on
+            return
+        seen = tuple(b.fen.split(" ")[0] for b in readable)
+        number = (self._taken[1] + 1) % len(seen) if seen == self._taken[0] else 0
+        self._taken = (seen, number)
+        b = self._as_followed(readable[number])
+        notes = []
+        if not b.turn_known:
+            notes.append("A picture doesn't show whose turn it is: change it below if it's wrong.")
+        if len(seen) > 1:
+            notes.append(f"Board {number + 1} of {len(seen)} on the screen; take again for the next one.")
+        play.start(b.fen, b.flipped, " ".join(notes) or "Position taken from the screen.")
+
+    def _end_taking(self) -> None:
+        self._taking = False
+
+    def _as_followed(self, b: FoundBoard) -> FoundBoard:
+        """What following the game on this board told about it, such as whose turn it is."""
+        # A single look can also take the board to be the other way around.
+        looks = [fen.split(" ")[0] for fen in (b.fen, rotated(b.fen)) if fen]
+        for bid, known in self.boards.items():
+            if bid != PLAY_ID and known.fen and known.fen.split(" ")[0] in looks and \
+                    abs(known.x - b.x) < b.size / 8 and abs(known.y - b.y) < b.size / 8:
+                return known
+        return b
+
     def _refresh_overlays(self) -> None:
         states = {}
         learn = self._learn_board()
         ex = None
-        readable = [bid for bid, b in self.boards.items() if b.fen]
-        biggest = max(readable, key=lambda bid: self.boards[bid].size, default=None)
+        main = self._main_board()
         for bid, b in self.boards.items():
             ev = self.evals.get(b.fen) if b.fen else None
             # Only a result for exactly this position may draw an arrow: the previous
@@ -670,7 +937,7 @@ class App(QObject):
             states[bid] = BarState(b.x, b.y, b.size, b.flipped, b.fen, b.turn_known, ev,
                                    best_move=best, second_move=second, threat_move=threat,
                                    rings=rings, hint=hint,
-                                   caption=self._caption(bid) if bid == biggest else "")
+                                   caption=self._caption(bid) if bid == main else "")
         self.overlay.update(states, self._screen_corner)
         self._update_panel(learn, ex)
 
@@ -689,6 +956,9 @@ class App(QObject):
         menu = QMenu()
         self.status_action = menu.addAction("")
         self.status_action.setEnabled(False)
+        menu.addSeparator()
+        menu.addAction("Play board…", self._open_play)
+        play_action = menu.addAction("Play on from the position on the screen", self._take_position)
         menu.addSeparator()
 
         self.enabled_action = QAction("Show evaluation bars", menu, checkable=True)
@@ -814,7 +1084,7 @@ class App(QObject):
         self._menu = menu
         self._hotkey_actions = {name: (item, item.text()) for name, item in (
             ("arrows", self.best_action), ("hint", self.hint_action), ("engine", next_action),
-            ("learn", self.learn_action), ("bars", self.enabled_action))}
+            ("learn", self.learn_action), ("bars", self.enabled_action), ("play", play_action))}
         self._update_status()
 
     @staticmethod
@@ -926,6 +1196,8 @@ class App(QObject):
 
     def quit(self) -> None:
         self.scan.stop()
+        if self.play is not None:
+            self.play.close()
         self.overlay.close()
         if self.panel is not None:
             self.panel.close()

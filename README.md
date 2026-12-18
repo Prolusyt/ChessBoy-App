@@ -29,6 +29,9 @@ screen; it never touches the website or app.
   Absurd suggest attacking, sacrificial moves instead of the safest ones. Each
   downloads itself the first time you pick it. See
   [Aggressive engines](#aggressive-engines).
+- **A play board that can start anywhere:** take the position from a picture, a
+  video or a page where you can't move the pieces, and play on from there against
+  the engine or for both sides. See [Play board](#play-board).
 - **Adjustable strength:** suggestions at full strength or like a 1320–2800
   Elo player.
 - **Hints in steps:** first only the piece to move, then the whole move when you
@@ -85,6 +88,8 @@ Left-click the tray icon to turn ChessBoy on or off. Right-click it for the menu
 
 | Menu item | What it does |
 | --- | --- |
+| Play board… | Opens ChessBoy's own board, see [Play board](#play-board). |
+| Play on from the position on the screen | Takes the position on the screen over to the play board. |
 | Show evaluation bars | On/off switch (same as left-clicking the icon). |
 | Show best move as an arrow | The engine's best move as a blue arrow. Off also hides learn mode's arrows and rings; its panel stays. |
 | Also show the second-best move | The engine's second choice as a red arrow. |
@@ -129,10 +134,28 @@ On Windows these work in every program. Change or remove them under *Settings…
 | `Alt+Shift+E` | Switch to the next engine that is installed |
 | `Alt+Shift+L` | Learn mode on or off |
 | `Alt+Shift+B` | ChessBoy on or off |
+| `Alt+Shift+P` | Play on from the position on the screen |
+
+### Play board
+
+A board of ChessBoy's own to play on: a new game, or the position that is on your
+screen right now, for example in a picture, a video or a book.
+
+- **Take position from the screen** (or `Alt+Shift+P` in any program) reads the biggest
+  board on the screen, also one behind the play board. Press it again for the next
+  board. It works while ChessBoy is switched off, too.
+- **A picture doesn't show everything.** If the wrong side is to move, change it under
+  *To move* before your first move. If a piece was read wrongly, right-click its square.
+- **Opponent:** the engine chosen in the tray menu, Stockfish at 1320 Elo up to full
+  strength, or nobody, to move both sides yourself. You play the side at the bottom;
+  *Switch sides* turns the board around.
+- **Help:** the bar, the arrows, hints and learn mode work on this board as on any other.
+  Untick *Show the evaluation bar and arrows on this board* to play without help.
+- *Take back* (`Ctrl+Z`) goes back to your last move.
 
 ### Learn mode
 
-Learn mode works on the biggest board on screen.
+Learn mode works on the play board if it is open, else on the biggest board on screen.
 
 - **On the board:** your best move in blue, the second best in red, and the
   opponent's threat in orange (what they would play if it were their move
@@ -213,6 +236,8 @@ read when ChessBoy starts:
 | `think_ahead` | true | Work out the likeliest next positions in idle time. |
 | `best_move_for` | `"bottom"` | `bottom` (your side) or `to_move`. |
 | `learn_mode` | false | Learn mode on or off. |
+| `play_engine` / `play_elo` | true / 1500 | The play board: whether the engine is your opponent, and its Elo (0 = full strength). |
+| `play_help` | true | Show the bar and arrows on the play board. |
 | `scan_interval_ms` | 350 | How often the screen is scanned. Moves on a board that was found are noticed in between. |
 | `min_board_px` | 96 | Ignore boards smaller than this. |
 | `bar_width` | 0 | Bar width in pixels; 0 scales it with the board. |
@@ -274,7 +299,9 @@ and the best move, and writes `found.png` with the boards marked.
    threat is the engine's best move with the opponent to move. The reasons
    come from chess rules applied to the move: material won, forks, discovered
    attacks, pieces saved or defended, threats stopped, castling, development.
-8. **Openings** (`chessboy/openings.py`). Each position is looked up in a list of
+8. **Play board** (`chessboy/play.py`, `chessboy/play_window.py`). The scan finds it
+   like any other board, but its position comes straight from the game.
+9. **Openings** (`chessboy/openings.py`). Each position is looked up in a list of
    about 8000 positions that 3865 named openings go through.
 
 The chess rules (moves, FEN, notation, check and mate) are implemented in

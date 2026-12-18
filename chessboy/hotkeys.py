@@ -17,6 +17,7 @@ ACTIONS = {
     "engine": "Switch to the next engine",
     "learn": "Learn mode on or off",
     "bars": "ChessBoy on or off",
+    "play": "Play on from the position on the screen",
 }
 
 MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MOD_NOREPEAT = 1, 2, 4, 8, 0x4000

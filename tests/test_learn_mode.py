@@ -333,7 +333,7 @@ def test_hotkeys_can_be_changed_and_problems_are_shown(app, monkeypatch):
     w.key_edits["hint"].setKeySequence(QKeySequence("Ctrl+F5"))
     assert not app.hotkeys._registered and not w.key_problems["hint"].text()
     app._typing_hotkey(False)
-    assert set(app.hotkeys._registered.values()) == {"arrows", "hint", "learn"}
+    assert set(app.hotkeys._registered.values()) == {"arrows", "hint", "learn", "play"}
     w._reset_hotkeys()
     assert app.cfg.hotkeys == config.DEFAULT_HOTKEYS
 
